@@ -391,6 +391,11 @@ struct WeReadSyncView: View {
                     .foregroundStyle(.red)
                     .font(.subheadline)
             } else {
+                if let aiStopReason = result.aiStopReason {
+                    Label(aiStopReason, systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.subheadline)
+                }
                 HStack {
                     Label("远程书架", systemImage: "books.vertical")
                     Spacer()

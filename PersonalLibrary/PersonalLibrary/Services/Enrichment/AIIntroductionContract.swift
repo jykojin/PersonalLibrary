@@ -9,7 +9,8 @@ struct ValidatedAIIntroduction: Equatable, Sendable {
 enum AIIntroductionValidationError: Error, Equatable, LocalizedError {
     case invalidJSON
     case invalidSchema
-    case identityMismatch
+    /// Carries which identity field differed. Not retried: the service stops on this error.
+    case identityMismatch(String)
     case incompleteSections
     case missingBookTitle
     case genericHeadings
@@ -20,11 +21,16 @@ enum AIIntroductionValidationError: Error, Equatable, LocalizedError {
     case excessiveOverlap
     case missingResearchSources
 
+    var isIdentityMismatch: Bool {
+        if case .identityMismatch = self { return true }
+        return false
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidJSON: return "返回内容不是完整 JSON"
         case .invalidSchema: return "返回 JSON 的字段结构不符合要求"
-        case .identityMismatch: return "书名、作者或 ISBN 身份不匹配"
+        case .identityMismatch(let detail): return BookIdentityMatcher.identityMismatchMessage(detail)
         case .incompleteSections:
             return "AI简介段落结构不完整或正文信息量不足"
         case .missingBookTitle: return "AI简介正文没有明确提及目标书名"
@@ -63,7 +69,7 @@ enum AIIntroductionContract {
         guard BookIdentityMatcher.hasValidISBN(draft.isbn) || matchedISBN.isEmpty else {
             throw AIIntroductionValidationError.invalidSchema
         }
-        guard BookIdentityMatcher.matches(
+        if let reason = BookIdentityMatcher.mismatchReason(
             requestedTitle: draft.title,
             requestedAuthor: draft.author,
             requestedISBN: draft.isbn,
@@ -71,8 +77,8 @@ enum AIIntroductionContract {
             candidateAuthor: identity["matched_author"] as? String,
             candidateISBN: matchedISBN,
             titleMatchPolicy: .explicitSubtitleWithISBN
-        ) else {
-            throw AIIntroductionValidationError.identityMismatch
+        ) {
+            throw AIIntroductionValidationError.identityMismatch(reason)
         }
         guard sections.count == 4,
               sections.compactMap({ $0["kind"] as? String }) == requiredKinds else {

@@ -20,7 +20,7 @@ struct AIIntroductionContractTests {
         }
         var wrongAuthor = draft
         wrongAuthor.author = "另一位作者"
-        #expect(throws: AIIntroductionValidationError.identityMismatch) {
+        expectIdentityMismatch {
             try AIIntroductionContract.validateResponse(json, for: wrongAuthor, endpoint: endpoint)
         }
     }
@@ -294,7 +294,7 @@ struct AIIntroductionContractTests {
         let endpoint = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!
         let valid = makeIntroductionJSON(nonWhitespaceCount: 900)
         let mismatch = replacingIdentityTitle(in: valid, with: "另一本书")
-        #expect(throws: AIIntroductionValidationError.identityMismatch) {
+        expectIdentityMismatch {
             try AIIntroductionContract.validateResponse(
                 mismatch,
                 for: BookDraft(title: "示例图书", author: "示例作者"),
@@ -339,6 +339,26 @@ struct AIIntroductionContractTests {
         }
     }
 
+    @Test("AI简介对未知作者的书仍按 ISBN 接受冒号副标题（保持原有行为）", arguments: ["", "未知作者"])
+    func introductionSubtitleWithISBNStillAcceptsUnknownAuthor(author: String) throws {
+        let endpoint = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!
+        let json = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 900),
+            title: "人生问答：生老病死苦的三十个问题",
+            author: "成庆",
+            isbn: "9787547330135",
+            bodyTitle: "人生问答"
+        )
+
+        #expect(throws: Never.self) {
+            try AIIntroductionContract.validateResponse(
+                json,
+                for: BookDraft(title: "人生问答", author: author, isbn: "9787547330135"),
+                endpoint: endpoint
+            )
+        }
+    }
+
     @Test("副标题兼容仍拒绝错误作者")
     func subtitleVariantRejectsWrongAuthor() {
         let json = replacingIdentity(
@@ -349,7 +369,7 @@ struct AIIntroductionContractTests {
             bodyTitle: "人生问答"
         )
 
-        #expect(throws: AIIntroductionValidationError.identityMismatch) {
+        expectIdentityMismatch {
             try AIIntroductionContract.validateResponse(
                 json,
                 for: BookDraft(
@@ -374,7 +394,7 @@ struct AIIntroductionContractTests {
                 bodyTitle: "人生问答"
             )
 
-            #expect(throws: AIIntroductionValidationError.identityMismatch) {
+            expectIdentityMismatch {
                 try AIIntroductionContract.validateResponse(
                     json,
                     for: BookDraft(
@@ -439,7 +459,7 @@ struct AIIntroductionContractTests {
             bodyTitle: "人生问答"
         )
 
-        #expect(throws: AIIntroductionValidationError.identityMismatch) {
+        expectIdentityMismatch {
             try AIIntroductionContract.validateResponse(
                 json,
                 for: BookDraft(
@@ -966,9 +986,14 @@ struct AIIntroductionContractTests {
         )
     }
 
-    @Test("身份不匹配提示包含 ISBN")
-    func identityMismatchFeedbackIncludesISBN() {
-        #expect(AIIntroductionValidationError.identityMismatch.localizedDescription.contains("ISBN"))
+    @Test("AI简介与事实检索的身份不匹配提示措辞一致且带具体差异")
+    func identityMismatchMessageMatchesFactRetrieval() {
+        let detail = "ISBN 不一致：库内 9787108036681，AI 核实为 9787559860774"
+        #expect(AIIntroductionValidationError.identityMismatch(detail).localizedDescription == "身份不匹配：\(detail)")
+        #expect(
+            AIIntroductionValidationError.identityMismatch(detail).localizedDescription
+                == AIEnrichmentContractError.identityMismatch(detail).localizedDescription
+        )
     }
 
     private func makeIntroductionJSON(nonWhitespaceCount: Int) -> String {

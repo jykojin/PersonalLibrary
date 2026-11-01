@@ -180,6 +180,12 @@ actor WeReadSyncService {
     /// 同步间隔（秒），默认 12 小时
     static let syncInterval: TimeInterval = 43200
 
+    /// 纯函数：微信读书同步本身无错误即记录同步时间。AI 中止（aiStopReason）不阻止记录，
+    /// 否则同步时间永不更新，每次回到前台都会重跑全量同步（2026-11-01 真机日志 49 次）。
+    static func shouldRecordSyncCompletion(for result: SyncResult) -> Bool {
+        result.error == nil
+    }
+
     /// 是否应该触发自动同步（已开启 + 距上次同步超过 1 小时 + 已登录）
     static func shouldAutoSync() -> Bool {
         shouldAutoSync(enabled: autoSyncEnabled, lastSync: lastSyncDate, now: Date())
@@ -204,6 +210,8 @@ actor WeReadSyncService {
         var totalRemote: Int = 0
         var tokenUsage: AITokenUsage = .accumulator
         var error: String?
+        /// AI 补全被中止的原因。只影响 AI，不代表微信读书同步失败（不阻止记录同步时间）。
+        var aiStopReason: String?
 
         var hasChanges: Bool {
             newBooksImported > 0 || progressUpdated > 0 || statusUpdated > 0 || booksArchived > 0 || booksEnriched > 0
@@ -219,6 +227,7 @@ actor WeReadSyncService {
             if statusUpdated > 0 { parts.append("状态更新 \(statusUpdated) 本") }
             if booksArchived > 0 { parts.append("移除 \(booksArchived) 本") }
             if let total = tokenUsage.total { parts.append("Token \(total)") }
+            if let aiStopReason { parts.append(aiStopReason) }
             return parts.joined(separator: "，")
         }
     }
@@ -737,7 +746,7 @@ actor WeReadSyncService {
                                 result.booksEnriched += 1
                             }
                             if AIEnrichmentAttemptPolicy.shouldStopBatch(for: outcome.aiStatus) {
-                                result.error = "AI 智能补全已中止：\(outcome.aiStatus.displayText)"
+                                result.aiStopReason = "AI 智能补全已中止：\(outcome.aiStatus.displayText)"
                                 shouldStopAfterCurrentBook = true
                             }
                             let tokenProgress = SyncProgress(
@@ -809,7 +818,7 @@ actor WeReadSyncService {
         }
 
         // 12. 记录同步时间
-        if result.error == nil {
+        if Self.shouldRecordSyncCompletion(for: result) {
             Self.lastSyncDate = Date()
         }
 

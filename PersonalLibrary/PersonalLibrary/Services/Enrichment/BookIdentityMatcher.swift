@@ -28,8 +28,7 @@ enum BookIdentityMatcher {
         }
         let requestedNames = normalizedAuthorNames(requestedAuthor ?? "")
         let candidateNames = normalizedAuthorNames(candidateAuthor ?? "")
-        let requestedAuthorText = (requestedAuthor ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasKnownAuthor = !requestedAuthorText.isEmpty && requestedAuthorText != "未知作者"
+        let hasKnownAuthor = isKnownAuthor(requestedAuthor)
         let authorsMatch = hasKnownAuthor && !requestedNames.isEmpty
             && !requestedNames.isDisjoint(with: candidateNames)
         if !normalizedRequestedTitle.isEmpty,
@@ -48,6 +47,53 @@ enum BookIdentityMatcher {
         }
 
         return !hasKnownAuthor || authorsMatch
+    }
+
+    /// Returns nil when `matches` would accept the candidate; otherwise explains which field,
+    /// replaced by the requested value, would make the same comparison pass.
+    static func mismatchReason(
+        requestedTitle: String,
+        requestedAuthor: String?,
+        requestedISBN: String?,
+        candidateTitle: String,
+        candidateAuthor: String?,
+        candidateISBN: String?,
+        titleMatchPolicy: TitleMatchPolicy = .exact
+    ) -> String? {
+        func clip(_ value: String?) -> String {
+            let text = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? "空" : String(text.prefix(80))
+        }
+        func passes(title: String, author: String?) -> Bool {
+            matches(
+                requestedTitle: requestedTitle, requestedAuthor: requestedAuthor, requestedISBN: requestedISBN,
+                candidateTitle: title, candidateAuthor: author, candidateISBN: candidateISBN,
+                titleMatchPolicy: titleMatchPolicy
+            )
+        }
+        if passes(title: candidateTitle, author: candidateAuthor) { return nil }
+        if normalizedISBN(requestedISBN) != nil, !isbnMatches(requestedISBN, candidateISBN) {
+            return "ISBN 不一致：库内 \(clip(requestedISBN))，AI 核实为 \(clip(candidateISBN))"
+        }
+        if passes(title: requestedTitle, author: candidateAuthor) {
+            return "书名不一致：库内《\(clip(requestedTitle))》，AI 核实为《\(clip(candidateTitle))》"
+        }
+        if passes(title: candidateTitle, author: requestedAuthor) {
+            return "作者不一致：库内「\(clip(requestedAuthor))」，AI 核实为「\(clip(candidateAuthor))」"
+        }
+        return "书名和作者均不一致：库内《\(clip(requestedTitle))》/\(clip(requestedAuthor))，"
+            + "AI 核实为《\(clip(candidateTitle))》/\(clip(candidateAuthor))"
+    }
+
+    /// Empty and the "未知作者" placeholder carry no identity evidence.
+    static func isKnownAuthor(_ author: String?) -> Bool {
+        let text = (author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text != "未知作者"
+    }
+
+    /// Single wording for identity failures in both fact retrieval and AI简介.
+    static func identityMismatchMessage(_ detail: String) -> String {
+        "身份不匹配：\(detail)"
     }
 
     static func isbnMatches(_ requested: String?, _ candidate: String?) -> Bool {
@@ -92,9 +138,23 @@ enum BookIdentityMatcher {
         return Set(separatedConjunctions
             .components(separatedBy: CharacterSet(charactersIn: "/、,，;；&＆\n"))
             .flatMap { name -> [String] in
+                // Douban writes translated authors as "[美] 艾恺" while AI sources often
+                // return "艾恺（Guy S. Alitto）"; strip only these annotations, never the name.
+                // A Latin bracket is an original name only after a Chinese name, so
+                // "Dumas (père)" and "(Anonymous)" stay intact.
                 let withoutRole = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(
                         of: #"\s+(?:著|编著|主编)$"#, with: "", options: .regularExpression
+                    )
+                    .replacingOccurrences(
+                        of: #"([）)])\s*(?:著|编著|主编)$"#, with: "$1", options: .regularExpression
+                    )
+                    .replacingOccurrences(
+                        of: #"(?<=\p{Han})\s*[（(][^（）()]*\p{Latin}[^（）()]*[）)]$"#, with: "", options: .regularExpression
+                    )
+                    // A bracketed name with nothing after it ("〔佚名〕") is the name itself.
+                    .replacingOccurrences(
+                        of: #"^[\[［【〔(（]\s*\p{Han}{1,4}\s*[\]］】〕)）]\s*(?=\S)"#, with: "", options: .regularExpression
                     )
                 // Multiple spaces separate coauthors on source pages. A single space
                 // may be part of a transliterated full name; English names stay intact.

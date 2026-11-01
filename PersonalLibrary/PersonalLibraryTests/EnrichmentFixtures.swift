@@ -1,4 +1,6 @@
 import Foundation
+import Testing
+@testable import PersonalLibrary
 
 enum EnrichmentFixtures {
     // JSON-LD identity/edition excerpt fetched on 2026-09-26 from
@@ -92,4 +94,21 @@ enum EnrichmentFixtures {
     <span class="pl">定价:</span> 39<br/>
     </div></body></html>
     """
+}
+
+/// Identity errors now carry a human-readable difference; assert the kind, not the text.
+func expectIdentityMismatch<T>(
+    sourceLocation: SourceLocation = #_sourceLocation,
+    _ body: () throws -> T
+) {
+    do {
+        _ = try body()
+        Issue.record("预期身份不匹配，但没有抛错", sourceLocation: sourceLocation)
+    } catch let error as AIEnrichmentContractError {
+        #expect(error.isIdentityMismatch, "实际错误：\(error)", sourceLocation: sourceLocation)
+    } catch let error as AIIntroductionValidationError {
+        #expect(error.isIdentityMismatch, "实际错误：\(error)", sourceLocation: sourceLocation)
+    } catch {
+        Issue.record("预期身份不匹配，实际为 \(error)", sourceLocation: sourceLocation)
+    }
 }

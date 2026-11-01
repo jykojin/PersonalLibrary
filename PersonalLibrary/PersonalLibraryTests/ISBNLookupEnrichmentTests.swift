@@ -52,6 +52,41 @@ struct ISBNLookupEnrichmentTests {
         ))
     }
 
+    @Test("作者国籍或朝代标注与外文原名括注不影响同一作者判定", arguments: [
+        ("[美] 艾恺", "艾恺"),
+        ("[美] 艾恺", "艾恺（Guy S. Alitto）"),
+        ("[美] 艾恺", "〔美〕艾恺 (Guy Salvatore Alitto)"),
+        ("艾恺", "[美]艾恺"),
+        ("（美）艾恺", "【美】 艾恺"),
+        ("[奥地利] 茨威格", "茨威格"),
+        ("(清) 曹雪芹", "曹雪芹"),
+        ("[美] 艾恺 著", "艾恺"),
+        ("[美] 艾恺", "艾恺（Guy S. Alitto）著"),
+        ("〔佚名〕", "〔佚名〕"),
+        ("【鲁迅】", "鲁迅"),
+        ("(Anonymous)", "(Anonymous)")
+    ])
+    func authorMatchingIgnoresNationalityAndForeignNameAnnotations(requested: String, candidate: String) {
+        #expect(BookIdentityMatcher.matches(
+            requestedTitle: "不绝文脉", requestedAuthor: requested, requestedISBN: "9787208181366",
+            candidateTitle: "不绝文脉", candidateAuthor: candidate, candidateISBN: "9787208181366"
+        ))
+    }
+
+    @Test("去掉国籍标注后仍须真实同名，且只有标注时不算已知作者匹配", arguments: [
+        ("[美] 艾恺", "王恺"),
+        ("[美] 艾恺", "[美]"),
+        ("[美] 艾恺", "[英] 艾略特"),
+        ("艾恺（Guy S. Alitto）", "Guy S. Alitto"),
+        ("Alexandre Dumas (père)", "Alexandre Dumas (fils)")
+    ])
+    func authorAnnotationStrippingKeepsRealNameComparison(requested: String, candidate: String) {
+        #expect(!BookIdentityMatcher.matches(
+            requestedTitle: "不绝文脉", requestedAuthor: requested, requestedISBN: "9787208181366",
+            candidateTitle: "不绝文脉", candidateAuthor: candidate, candidateISBN: "9787208181366"
+        ))
+    }
+
     @Test("中文音译姓名中的单空格不能误当合著分隔")
     func authorMatchingPreservesTransliteratedFullName() {
         #expect(!BookIdentityMatcher.matches(

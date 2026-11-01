@@ -88,10 +88,24 @@ struct ValidatedAIRetrieval: Sendable {
     let rejections: [EnrichmentField: String]
 }
 
-enum AIEnrichmentContractError: Error, Equatable {
+enum AIEnrichmentContractError: Error, Equatable, LocalizedError {
     case invalidJSON
     case unsuccessfulStatus
-    case identityMismatch
+    /// Carries which identity field differed, so users see more than a code name.
+    case identityMismatch(String)
+
+    var isIdentityMismatch: Bool {
+        if case .identityMismatch = self { return true }
+        return false
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidJSON: return "AI 返回内容不是完整 JSON"
+        case .unsuccessfulStatus: return "AI 未按约定返回可验证结果"
+        case .identityMismatch(let detail): return BookIdentityMatcher.identityMismatchMessage(detail)
+        }
+    }
 }
 
 enum AIEnrichmentContract {
@@ -137,15 +151,21 @@ enum AIEnrichmentContract {
               } ?? true) else {
             throw AIEnrichmentContractError.invalidJSON
         }
-        guard BookIdentityMatcher.matches(
+        // Facts are written into the record, so the colon-subtitle tolerance also needs a known
+        // author that matches; AI简介 keeps its ISBN-only anchor (spec §28).
+        let titlePolicy: BookIdentityMatcher.TitleMatchPolicy = BookIdentityMatcher.isKnownAuthor(draft.author)
+            ? .explicitSubtitleWithISBN
+            : .exact
+        if let reason = BookIdentityMatcher.mismatchReason(
             requestedTitle: draft.title,
             requestedAuthor: draft.author,
             requestedISBN: draft.isbn,
             candidateTitle: matchedTitle,
             candidateAuthor: matchedAuthor,
-            candidateISBN: matchedISBN
-        ) else {
-            throw AIEnrichmentContractError.identityMismatch
+            candidateISBN: matchedISBN,
+            titleMatchPolicy: titlePolicy
+        ) {
+            throw AIEnrichmentContractError.identityMismatch(reason)
         }
         guard let fields = root["fields"] as? [String: Any] else {
             throw AIEnrichmentContractError.invalidJSON

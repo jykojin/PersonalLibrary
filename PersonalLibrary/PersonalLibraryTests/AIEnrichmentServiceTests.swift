@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import PersonalLibrary
 
@@ -33,8 +34,8 @@ struct AIEnrichmentServiceTests {
     }
 
     @Test("简介成功不掩盖出版补查的身份或 JSON 失败", arguments: [
-        (#"{"status":"ok""#, "invalidJSON"),
-        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "identityMismatch")
+        (#"{"status":"ok""#, "AI 返回内容不是完整 JSON"),
+        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "身份不匹配：书名和作者均不一致：库内《示例图书》/示例作者，AI 核实为《另一本书》/其他作者")
     ])
     func introductionSuccessPreservesPublicationFailure(response: String, error: String) async {
         let empty = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{}}"#
@@ -58,8 +59,8 @@ struct AIEnrichmentServiceTests {
     }
 
     @Test("补充检索的身份或 JSON 错误仍作为验证失败返回", arguments: [
-        (#"{"status":"ok""#, "invalidJSON"),
-        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "identityMismatch")
+        (#"{"status":"ok""#, "AI 返回内容不是完整 JSON"),
+        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "身份不匹配：书名和作者均不一致：库内《示例图书》/示例作者，AI 核实为《另一本书》/其他作者")
     ])
     func publicationFollowUpDoesNotHideInvalidResponses(response: String, error: String) async {
         let empty = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{}}"#
@@ -101,7 +102,8 @@ struct AIEnrichmentServiceTests {
         let service = AIEnrichmentService(
             client: client,
             config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"),
-            factTimeout: .milliseconds(100)
+            // The first round must fit with margin even when the full suite runs in parallel.
+            factTimeout: .seconds(1)
         )
 
         let outcome = await service.enrich(
@@ -569,6 +571,51 @@ struct AIEnrichmentServiceTests {
         #expect(await client.requests[1].messages.last?.content.contains("上一次未通过验证") == true)
     }
 
+    @Test("AI简介身份不匹配时不重写，避免同样输入再耗一次完整生成")
+    func introductionIdentityMismatchDoesNotRetry() async {
+        let client = SequencedAICompletionClient(responses: [
+            AICompletionResponse(
+                content: validIntroductionJSON(matchedTitle: "另一本书"),
+                usage: AITokenUsage(input: 10, output: 5, total: 15)
+            ),
+            AICompletionResponse(content: validIntroductionJSON(), usage: .unknown)
+        ])
+        let service = AIEnrichmentService(
+            client: client,
+            config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        )
+        let draft = BookDraft(title: "示例图书", author: "示例作者")
+
+        let outcome = await service.enrich(draft: draft, targets: [.aiIntroduction])
+
+        #expect(await client.requests.count == 1)
+        #expect(outcome.draft.aiIntroduction == nil)
+        let expected = AIIntroductionValidationError
+            .identityMismatch("书名不一致：库内《示例图书》，AI 核实为《另一本书》").localizedDescription
+        #expect(outcome.status == .validationRejected(expected))
+        #expect(outcome.rejections[.aiIntroduction] == expected)
+        #expect(outcome.tokenUsage == AITokenUsage(input: 10, output: 5, total: 15))
+    }
+
+    @Test("事实检索身份不匹配时把具体原因记到所请求的字段上")
+    func factIdentityMismatchIsRecordedOnRequestedFields() async {
+        let client = SequencedAICompletionClient(responses: [
+            AICompletionResponse(
+                content: #"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"示例作者"},"fields":{}}"#,
+                usage: .unknown
+            )
+        ])
+        let service = AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        let draft = BookDraft(title: "示例图书", author: "示例作者", aiIntroduction: "已有简介")
+
+        let outcome = await service.enrich(draft: draft, targets: [.translator])
+
+        let expected = "身份不匹配：书名不一致：库内《示例图书》，AI 核实为《另一本书》"
+        #expect(outcome.status == .validationRejected(expected))
+        #expect(outcome.rejections[.translator] == "未采用：书籍身份核验未通过")
+        #expect(outcome.draft == draft)
+    }
+
     @Test("事实检索认证失败后不再请求 AI简介")
     func stopsAfterFatalFactLookupFailure() async {
         let client = FailingAICompletionClient(error: AIClientError.unauthorized)
@@ -648,6 +695,41 @@ struct AIEnrichmentServiceTests {
         #expect(await client.requestCount == 1)
     }
 
+    @Test("App 退到后台导致的连接断开是可重试失败，不中止整批", arguments: [
+        NWError.posix(.ENOTCONN),
+        NWError.posix(.ECONNABORTED),
+        NWError.posix(.ECONNRESET)
+    ])
+    func networkDropIsRetryable(error: NWError) async {
+        let service = AIEnrichmentService(
+            client: FailingAICompletionClient(error: error),
+            config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        )
+
+        let outcome = await service.enrich(draft: BookDraft(title: "示例图书", author: "示例作者"), targets: [.publisher])
+
+        guard case .retryableFailure = outcome.status else {
+            Issue.record("连接断开应可重试，实际为 \(outcome.status)")
+            return
+        }
+        #expect(!AIEnrichmentAttemptPolicy.shouldStopBatch(for: outcome.status))
+    }
+
+    @Test("TLS 证书错误仍是致命失败")
+    func tlsFailureStaysFatal() async {
+        let service = AIEnrichmentService(
+            client: FailingAICompletionClient(error: NWError.tls(errSSLBadCert)),
+            config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        )
+
+        let outcome = await service.enrich(draft: BookDraft(title: "示例图书", author: "示例作者"), targets: [.publisher])
+
+        guard case .fatalFailure = outcome.status else {
+            Issue.record("TLS 错误应保持致命，实际为 \(outcome.status)")
+            return
+        }
+    }
+
     @Test("DNS 暂时解析失败保留重试机会")
     func classifiesDNSResolutionFailureAsRetryable() async {
         let client = FailingAICompletionClient(error: AIEndpointPolicyError.dnsResolutionFailed)
@@ -690,7 +772,7 @@ struct AIEnrichmentServiceTests {
         #expect(outcome.tokenUsage == AITokenUsage(input: Int.max, output: Int.max, total: Int.max))
     }
 
-    private func validIntroductionJSON() -> String {
+    private func validIntroductionJSON(matchedTitle: String = "示例图书") -> String {
         let headings = ["《示例图书》的创作坐标", "核心主题与叙事笔法", "阅读节奏及思想回响", "同类作品比较与延伸阅读"]
         let prefixes = [
             "《示例图书》由示例作者创作，置于特定时代背景，采用小说体裁，聚焦核心内容并确立作品定位。",
@@ -722,7 +804,7 @@ struct AIEnrichmentServiceTests {
         let object: [String: Any] = [
             "status": "ok",
             "identity": [
-                "matched_title": "示例图书",
+                "matched_title": matchedTitle,
                 "matched_author": "示例作者",
                 "matched_isbn": ""
             ],
@@ -851,7 +933,8 @@ private actor FirstResponseThenDelayedClient: AICompletionClient {
         if requestCount == 1 {
             return AICompletionResponse(content: factResponse, usage: .unknown)
         }
-        try await Task.sleep(for: .milliseconds(250))
+        // Far beyond every deadline these tests use; the hard deadline does not wait for it.
+        try await Task.sleep(for: .seconds(10))
         return AICompletionResponse(content: "{}", usage: .unknown)
     }
 }

@@ -352,6 +352,7 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
             } catch let error as URLError where error.code == .networkConnectionLost {
                 guard attempt + 1 < maximumRequestAttempts else { throw error }
                 try Task.checkCancellation()
+                AppLogger.warning("AI 请求连接中断(-1005)，立即重试 attempt=\(attempt + 2)", category: "AIEnrichment")
                 continue
             }
             let (data, response) = dataAndResponse
@@ -371,7 +372,9 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
                     response.value(forHTTPHeaderField: "Retry-After")
                 )
                 if attempt + 1 < maximumRequestAttempts {
-                    try await Task.sleep(for: .seconds(AIRetryDelayPolicy.bounded(delay)))
+                    let wait = AIRetryDelayPolicy.bounded(delay)
+                    AppLogger.warning("AI 请求被限流(429)，等待 \(wait)s 后重试", category: "AIEnrichment")
+                    try await Task.sleep(for: .seconds(wait))
                     continue
                 }
                 throw AIClientError.rateLimited(retryAfter: delay)

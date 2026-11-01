@@ -69,7 +69,7 @@ struct AIEnrichmentContractTests {
 
         #expect(result.candidate.publisher == "海南出版社")
         #expect(result.rejections.isEmpty)
-        #expect(throws: AIEnrichmentContractError.identityMismatch) {
+        expectIdentityMismatch {
             try AIEnrichmentContract.validateRetrievalResponse(
                 json, for: BookDraft(title: "文化中国的青春岁月", author: "刘刚; 李冬君", isbn: "9787559860774"),
                 endpoint: URL(string: "https://api.example.com/v1")!, requestedFields: [.publisher]
@@ -208,12 +208,65 @@ struct AIEnrichmentContractTests {
         }
     }
 
+    @Test("事实检索在 ISBN 与作者都一致时接受冒号副标题")
+    func retrievalAcceptsColonSubtitleAnchoredByISBN() throws {
+        let json = #"{"status":"ok","identity":{"matched_title":"不绝文脉：芝大中华文明课","matched_author":"[美] 艾恺","matched_isbn":"9787108036681"},"fields":{"publisher":{"value":"生活·读书·新知三联书店","sources":["https://book.douban.com/subject/38455223/"]}}}"#
+        let result = try AIEnrichmentContract.validateRetrievalResponse(
+            json, for: BookDraft(title: "不绝文脉", author: "[美] 艾恺", isbn: "9787108036681"),
+            endpoint: URL(string: "https://api.example.com/v1")!, requestedFields: [.publisher]
+        )
+
+        #expect(result.candidate.publisher == "生活·读书·新知三联书店")
+    }
+
+    @Test("事实检索的冒号副标题宽容仍要求有效 ISBN 锚点与作者一致", arguments: [
+        (nil as String?, "[美] 艾恺"),
+        ("9787108036681", "王恺"),
+        ("9787108036681", ""),
+        ("9787108036681", "未知作者")
+    ])
+    func retrievalSubtitleToleranceKeepsAnchors(isbn: String?, author: String) {
+        let json = #"{"status":"ok","identity":{"matched_title":"不绝文脉：芝大中华文明课","matched_author":"[美] 艾恺","matched_isbn":"9787108036681"},"fields":{}}"#
+        expectIdentityMismatch {
+            try AIEnrichmentContract.validateRetrievalResponse(
+                json, for: BookDraft(title: "不绝文脉", author: author, isbn: isbn),
+                endpoint: URL(string: "https://api.example.com/v1")!, requestedFields: [.publisher]
+            )
+        }
+    }
+
+    @Test("身份不匹配的提示说明具体是哪一项不一致", arguments: [
+        ("另一本书", "示例作者", nil as String?, "书名不一致：库内《示例图书》，AI 核实为《另一本书》"),
+        ("示例图书", "其他作者", nil, "作者不一致：库内「示例作者」，AI 核实为「其他作者」"),
+        ("另一本书", "其他作者", nil, "书名和作者均不一致：库内《示例图书》/示例作者，AI 核实为《另一本书》/其他作者"),
+        ("示例图书", "示例作者", "9787559860774", "ISBN 不一致：库内 9787108036681，AI 核实为 9787559860774")
+    ])
+    func identityMismatchDescribesTheDifferingField(
+        title: String, author: String, matchedISBN: String?, expected: String
+    ) throws {
+        let isbnPart = matchedISBN.map { #","matched_isbn":"\#($0)""# } ?? ""
+        let json = #"{"status":"ok","identity":{"matched_title":"\#(title)","matched_author":"\#(author)"\#(isbnPart)},"fields":{}}"#
+        let draft = BookDraft(
+            title: "示例图书", author: "示例作者", isbn: matchedISBN == nil ? nil : "9787108036681"
+        )
+
+        do {
+            _ = try AIEnrichmentContract.validateRetrievalResponse(
+                json, for: draft, endpoint: URL(string: "https://api.example.com/v1")!, requestedFields: [.publisher]
+            )
+            Issue.record("应当身份不匹配")
+        } catch let error as AIEnrichmentContractError {
+            #expect(error == .identityMismatch(expected))
+            #expect(error.localizedDescription == "身份不匹配：\(expected)")
+        }
+    }
+
     @Test("串书结果与 JSON 外附说明均整次拒绝")
     func rejectsIdentityMismatchAndWrappedJSON() {
         let mismatch = #"""
         {"status":"ok","identity":{"matched_title":"另一本书","matched_author":"示例作者"},"fields":{}}
         """#
-        #expect(throws: AIEnrichmentContractError.identityMismatch) {
+        expectIdentityMismatch {
             try AIEnrichmentContract.validateRetrievalResponse(
                 mismatch,
                 for: BookDraft(title: "示例图书", author: "示例作者"),
@@ -266,7 +319,7 @@ struct AIEnrichmentContractTests {
             of: "978-7-0200-0220-7",
             with: "978-7-0200-0221-4"
         )
-        #expect(throws: AIEnrichmentContractError.identityMismatch) {
+        expectIdentityMismatch {
             try AIEnrichmentContract.validateRetrievalResponse(
                 mismatchedJSON,
                 for: draft,
@@ -295,7 +348,7 @@ struct AIEnrichmentContractTests {
         }
         """#
 
-        #expect(throws: AIEnrichmentContractError.identityMismatch) {
+        expectIdentityMismatch {
             try AIEnrichmentContract.validateRetrievalResponse(
                 json,
                 for: BookDraft(
@@ -327,7 +380,7 @@ struct AIEnrichmentContractTests {
         }
         """#
 
-        #expect(throws: AIEnrichmentContractError.identityMismatch) {
+        expectIdentityMismatch {
             try AIEnrichmentContract.validateRetrievalResponse(
                 json,
                 for: BookDraft(

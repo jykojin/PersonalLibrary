@@ -185,7 +185,27 @@ struct WeReadAIEnrichmentTests {
         ).sync(container: container, skipLockCheck: true)
 
         #expect(await provider.bookmarkCallCount == 1)
-        #expect(result.error?.contains("认证失败") == true)
+        #expect(result.aiStopReason?.contains("认证失败") == true)
+        #expect(result.summary.contains("认证失败"))
+        // AI 中止只影响 AI，不能让书架/进度同步被当成失败而反复重跑
+        #expect(result.error == nil)
+        #expect(WeReadSyncService.shouldRecordSyncCompletion(for: result))
+        // 同步历史只记录微信读书同步本身的错误，AI 中止不能让成功的同步显示为“失败”
+        let history = try ModelContext(container).fetch(FetchDescriptor<SyncHistoryRecord>())
+        #expect(history.count == 1)
+        #expect(history.first?.errorMessage == nil)
+    }
+
+    @Test("只有微信读书同步本身出错才不记录同步时间，AI 中止不算")
+    func syncCompletionIgnoresAIStopReason() {
+        var aiStopped = WeReadSyncService.SyncResult()
+        aiStopped.aiStopReason = "AI 智能补全已中止：失败: 认证失败"
+        #expect(WeReadSyncService.shouldRecordSyncCompletion(for: aiStopped))
+
+        var failed = WeReadSyncService.SyncResult()
+        failed.error = "同步失败：网络错误"
+        #expect(!WeReadSyncService.shouldRecordSyncCompletion(for: failed))
+        #expect(WeReadSyncService.shouldRecordSyncCompletion(for: WeReadSyncService.SyncResult()))
     }
 
     @Test("平台书自动生成 AI简介并累计 Token 到结果和进度")
@@ -662,7 +682,8 @@ struct WeReadAIEnrichmentTests {
 
         let result = await syncTask.value
         #expect(await enricher.callCount == 1)
-        #expect(result.error?.contains("认证失败") == true)
+        #expect(result.aiStopReason?.contains("认证失败") == true)
+        #expect(result.error == nil)
     }
 
     private func makeContainer() throws -> ModelContainer {
@@ -671,7 +692,8 @@ struct WeReadAIEnrichmentTests {
             Bookshelf.self,
             PersonalLibrary.Tag.self,
             ReadingRecord.self,
-            ImportRecord.self
+            ImportRecord.self,
+            SyncHistoryRecord.self
         ])
         return try ModelContainer(
             for: schema,
