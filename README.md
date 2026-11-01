@@ -59,7 +59,7 @@
 | 安全存储 | Keychain Services |
 | 网络 | URLSession (async/await) |
 | 并发 | Swift Concurrency (actors, TaskGroup) |
-| 测试 | Swift Testing framework（552 个单元/集成测试 + 3 个 UI 测试） |
+| 测试 | Swift Testing framework（615 个单元/集成测试 + 3 个 UI 测试） |
 
 ## 项目结构
 
@@ -152,7 +152,7 @@ xcodebuild -scheme PersonalLibrary \
 
 ## 测试
 
-Swift Testing 框架，当前共 552 个单元/集成测试和 3 个 UI 测试，0 失败；应用目标行覆盖率 25.04%（8135/32485，2026-09-22 最终全量模拟器测试），覆盖：
+Swift Testing 框架，当前共 615 个单元/集成测试和 3 个 UI 测试，0 失败（2026-11-01）；应用目标行覆盖率 25.04%（8135/32485，2026-09-22 最终全量模拟器测试），覆盖：
 
 - 数据模型与枚举逻辑
 - 微信读书 Web/Skill 双源同步
