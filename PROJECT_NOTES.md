@@ -2,7 +2,7 @@
 
 > 本文是面向开发者（及 AI 协作）的**知识沉淀**：当前功能全景、架构、关键设计决策与踩坑、版本演进。
 > 与其它文档分工：`README.md` 对外介绍、`SETUP.md` 建工程步骤、`CLAUDE.md` 协作纪律与权限。**本文不重复这些，只记"为什么这么做 / 坑在哪"。**
-> 最后更新：v0.68（2026-09-25），包含智能补全升级与出版日期修复。注：下方第 6 节里程碑沿用旧的开发编号（tag 序列曾重排，见 commit 7f7183e），与实际 tag 号不对应，仅作功能演进参考。
+> 最后更新：v0.69（2026-11-02），包含 AI 补全身份校验与微信读书同步循环修复。注：下方第 6 节里程碑沿用旧的开发编号（tag 序列曾重排，见 commit 7f7183e），与实际 tag 号不对应，仅作功能演进参考。
 
 ---
 
@@ -183,6 +183,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 - **v0.66**：**豆瓣简介只抓到折叠版的 bug**（`97379e0`）—— 删掉重复解析器，正文不再被截断在约 400 字（见 9.2）。
 - **v0.67**：**「从备份恢复」「从 Excel 导入」点了没反应的 bug** —— 三个 `.fileImporter` 挂在同一个 `List` 上，SwiftUI 只让最后一个生效（见第 9 节第 9 行）。同轮完成 **AI介绍 全量重写 2897 条**（工具链见 `.claude/skills/ai-book-intro/` 与 `tools/ai_intro/`）。
 - **v0.68（2026-09-25）**：发布统一普通/AI 智能补全、AI 配置与微信读书 AI简介；包含 3000 字上限、后台连续性、豆瓣跨版本译者、AI JSON/身份校验和多格式出版日期及历史迁移修复。对应实现提交 `76d41e6`、`84daed6`、`e6bf307`；需求、设计、实现与验证记录见 `docs/superpowers/specs/2026-09-19-ai-enrichment-upgrade-design.md` 和对应实施计划。
+- **v0.69（2026-11-02）**：发布来源装饰/合著身份兼容、无新增字段状态、出版信息补查与百炼来源绑定（`9ba9cc2`），以及 AI 补全身份校验误拒、无效重写、具体差异提示与微信读书同步循环修复（`de62bd5`）。真机《不绝文脉》AI补全 144.6s 无结果 → 66.7s 补全译者与 AI简介；615 个单元/集成测试与 3 个 UI 测试通过。详见第 9 节第 14–22 行与规格第 25–28 节。
 
 - **v0.68 开发记录（2026-09-20）**：智能补全升级为统一原子能力；普通来源固定为豆瓣 → Goodreads → Open Library，新增豆瓣译者、AI 设置/模型列表/证据闸门、AI简介、独立及批量 AI 按钮，并接入微信读书自动同步。批量保持顺序执行；普通来源每本间隔 2 秒，AI 批量不另加固定等待。
 - **v0.68 开发记录（2026-09-21）**：修复 qwen3.7-plus 深度思考挤占输出空间导致事实与 AI简介残缺 JSON；新增结束原因识别、分档预算、-1005 重试，并取消逐段字数死限。该阶段曾使用 900–1200 字闸门，随后已由下方“3000 字与 Unicode 资源修订”取代。模拟器真实生成《大一统的制度密码》约 128 秒通过。
@@ -194,7 +195,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 - **v0.68 开发记录（2026-09-22 补全结果语义与出版日期）**：《人生问答》事实响应为完整 `status:error` 时不再伪装成整本书“未找到”，而是在同一阶段预算内重试并最终按协议拒绝；提示词明确已核实书籍但字段缺失时返回 `status:ok` 与空 `fields`。出版日期解析兼容豆瓣常见的 `yyyy-M` / `yyyy-M-d`，修复《大一统的制度密码》`2026-8` 以及同类日期被丢弃。
 - **v0.68 开发记录（2026-09-22 AI简介身份与空字段审计）**：《人生问答》的完整副标题不再被误判为另一本书；有效输入 ISBN 现在要求 AI简介响应返回等价 `matched_isbn`，同时保留作者匹配并只放宽明确冒号形成的副标题。真机只读审计确认空页数/定价多数来自上游缺值或尚未运行普通补全，空出版日期中另有旧版非补零日期解析留下的历史数据；详见实施计划 6.9–6.10。
 - **v0.68 开发记录（2026-09-23 出版日期解析与历史迁移）**：`PublicationDateParser` 统一兼容纯年、非补零年月日、点号/斜杠/中文/英文月份、Excel `yyyy.0` 和全角点号/斜杠，Excel 导入改为复用同一路径。启动迁移仅修复能确定还原的 5–6 位异常年份（如 `20239 → 2023-09-01`），无法恢复已为 `nil` 的历史空值。最终 570 个单元/集成测试（80 suites）和 3 个 UI 测试通过，模拟器与 iPhone 14 Plus 构建成功，并已覆盖安装到真机。
-- **未发布开发记录（2026-11-01 AI补全慢与同步循环）**：真机加 AI 分阶段计时日志定位：单次 AI简介生成 60–100s 是固有成本，叠加身份校验误拒（国籍前缀、冒号副标题）与无效重写使《不绝文脉》144.6s 一无所获；修复后 66.7s 补全译者与 AI简介。另查出微信读书同步因后台断网被判致命失败而无法记录同步时间，形成回前台即全量重跑的循环。`de62bd5`；615 个单元/集成测试与 3 个 UI 测试连续两次通过，代码审查与安全审查通过，已装 iPhone 14 Plus。
+- **v0.69 开发记录（2026-11-01 AI补全慢与同步循环）**：真机加 AI 分阶段计时日志定位：单次 AI简介生成 60–100s 是固有成本，叠加身份校验误拒（国籍前缀、冒号副标题）与无效重写使《不绝文脉》144.6s 一无所获；修复后 66.7s 补全译者与 AI简介。另查出微信读书同步因后台断网被判致命失败而无法记录同步时间，形成回前台即全量重跑的循环。`de62bd5`；615 个单元/集成测试与 3 个 UI 测试连续两次通过，代码审查与安全审查通过，已装 iPhone 14 Plus。
 
 ---
 
@@ -212,7 +213,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ---
 
-## 9. 修复追踪表（v0.59–v0.68 及未发布，2026-08-09 ~ 11-01）
+## 9. 修复追踪表（v0.59–v0.69，2026-08-09 ~ 11-01）
 
 记录各版本集中排查的问题。每行给出 **症状 → 版本 → commit → 根因 → 防护测试**，
 细节见第 4 节对应小节。查历史时从这张表入手，比翻 git log 快。
@@ -232,16 +233,16 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 | 11 | 《大便书（纪念版）》译者没有补出 | v0.68 | `84daed6` | 豆瓣精确版本缺译者且标签外冒号干扰解析；身份核验后仅借用其他版本译者 | `ISBNLookupEnrichmentTests` | 实施计划 6.6 |
 | 12 | 《人生问答》提示 invalid JSON 或书名与作者不匹配 | v0.68 | `84daed6`、`e6bf307` | 完整非成功 JSON 被误分类，副标题被全等比较误拒；拆分状态，并以 ISBN 与作者约束副标题兼容 | `AIEnrichmentContractTests`、`AIEnrichmentServiceTests`、`AIIntroductionContractTests` | 实施计划 6.7、6.9 |
 | 13 | 出版日期为空，或 Excel 导入后变成异常年份 | v0.68 | `84daed6`、`e6bf307` | 非补零等格式不兼容且 Excel 使用独立解析；现共用 UTC 解析器并定向迁移异常非空日期 | `BookDraftTests`、`PublicationDateMigrationTests`、Excel 导入回归 | 实施计划 6.8、6.11 |
-| 14 | 《文化中国的青春岁月》来源 ISBN 一致但书名/作者验证失败 | 未发布 | `9ba9cc2` | 来源标题含上下卷及宣传尾句，合著作者以多空白分隔且含署名后缀；只在 ISBN 和已知作者匹配时兼容来源装饰，不改用户数据 | `ISBNLookupEnrichmentTests`、`AIEnrichmentContractTests`、`AIIntroductionContractTests` | 规格第 24 节、实施计划 6.13 |
-| 15 | 《南怀瑾的最后100天》普通/AI 补全无结果被误解为身份失败 | 未发布 | `9ba9cc2` | Goodreads 同 ISBN/作者标题末尾 `(增订版)(精)` 未被兼容；豆瓣已匹配但无新增字段被误标验证拒绝。增加锚定装帧兼容和 `noNewFields` 状态，保留字段证据与重试边界 | `ISBNLookupEnrichmentTests`、`AIIntroductionContractTests`、`AIEnrichmentServiceTests`、`EnrichmentCoordinatorTests` | 规格第 25 节、实施计划 6.14 |
-| 16 | 普通来源缺字段后，AI 合法空/部分结果使出版信息检索提前结束 | 未发布 | `9ba9cc2` | 出版社上下文及替代查询策略缺失；首轮合法响应立即结束。对未拒绝的空日期/页数/定价补查一次，共用原两次/60 秒预算，累积事实与拒绝，不猜填冲突 | `AIEnrichmentServiceTests`、`AIEnrichmentContractTests` | 规格第 26 节、实施计划 6.15、南怀瑾出版元数据核查 |
+| 14 | 《文化中国的青春岁月》来源 ISBN 一致但书名/作者验证失败 | v0.69 | `9ba9cc2` | 来源标题含上下卷及宣传尾句，合著作者以多空白分隔且含署名后缀；只在 ISBN 和已知作者匹配时兼容来源装饰，不改用户数据 | `ISBNLookupEnrichmentTests`、`AIEnrichmentContractTests`、`AIIntroductionContractTests` | 规格第 24 节、实施计划 6.13 |
+| 15 | 《南怀瑾的最后100天》普通/AI 补全无结果被误解为身份失败 | v0.69 | `9ba9cc2` | Goodreads 同 ISBN/作者标题末尾 `(增订版)(精)` 未被兼容；豆瓣已匹配但无新增字段被误标验证拒绝。增加锚定装帧兼容和 `noNewFields` 状态，保留字段证据与重试边界 | `ISBNLookupEnrichmentTests`、`AIIntroductionContractTests`、`AIEnrichmentServiceTests`、`EnrichmentCoordinatorTests` | 规格第 25 节、实施计划 6.14 |
+| 16 | 普通来源缺字段后，AI 合法空/部分结果使出版信息检索提前结束 | v0.69 | `9ba9cc2` | 出版社上下文及替代查询策略缺失；首轮合法响应立即结束。对未拒绝的空日期/页数/定价补查一次，共用原两次/60 秒预算，累积事实与拒绝，不猜填冲突 | `AIEnrichmentServiceTests`、`AIEnrichmentContractTests` | 规格第 26 节、实施计划 6.15、南怀瑾出版元数据核查 |
 
-| 17 | 出版信息补查后仍为空，模型错误否认真实 ISBN 或编造来源 URL | 未发布 | `9ba9cc2` | 真机搜索列表显示复杂单消息让检索偏向作者；分离合同与图书查询，百炼官方事实请求改用平台搜索编号绑定，定价明确带币种字符串；不迁移其他 endpoint 的凭据 | `AICompletionClientTests`、`AIEnrichmentServiceTests`、`AIEnrichmentContractTests` | 规格第 27 节、实施计划 6.16 |
-| 18 | 《不绝文脉》AI补全很慢（144.6s）且什么都没补上 | 未发布 | `de62bd5` | 身份不匹配后仍"带失败原因重写"（身份是固定输入，重写必然再失败，真机 3 次重写 0 次挽回），白耗一次完整 AI简介生成；改为身份不匹配直接结束 | `introductionIdentityMismatchDoesNotRetry` | 规格第 28 节 |
-| 19 | 译著（作者「[美] 艾恺」）AI 身份校验误拒 | 未发布 | `de62bd5` | 作者归一化只去标点，`[美] 艾恺`→`美艾恺` ≠ `艾恺`；改为去掉前置国籍/朝代标注与中文名后的外文原名括注（整名在括号内、拉丁姓名后括注不剥离） | `authorMatchingIgnoresNationalityAndForeignNameAnnotations`、`authorAnnotationStrippingKeepsRealNameComparison` | 规格第 28 节 |
-| 20 | 事实检索返回《不绝文脉：芝大中华文明课》被拒，界面只显示 `验证拒绝: identityMismatch` | 未发布 | `de62bd5` | 事实检索沿用精确书名，AI简介却已接受 ISBN 锚定的冒号副标题；错误以 `String(describing:)` 显示枚举名。改为事实检索在 ISBN 等价且已知作者一致时接受冒号副标题；提示指出具体差异项及两侧取值，并按字段标注"未采用" | `retrievalAcceptsColonSubtitleAnchoredByISBN`、`identityMismatchDescribesTheDifferingField`、`factIdentityMismatchIsRecordedOnRequestedFields` | 规格第 28 节 |
-| 21 | 微信读书每次回到前台都重跑全量同步 + AI补全（单份日志 49 次） | 未发布 | `de62bd5` | App 退后台时 AI 请求被断开（`NWError` POSIX 57/53），旧分类把未识别的 `NWError` 当致命失败 → 写 `result.error` → `lastSyncDate` 只在无 error 时更新 → 同步时间停在 10-08。改为 `NWError`（TLS 除外）可重试；AI 中止改记 `aiStopReason`，不阻止记录同步时间 | `networkDropIsRetryable`、`tlsFailureStaysFatal`、`syncCompletionIgnoresAIStopReason` | 规格第 28 节 |
-| 22 | 全量测试偶发失败（非用户可见） | 未发布 | `de62bd5` | `publicationFollowUpDeadlinePreservesFirstFacts` 只给 100ms 事实预算，全量并行负载下首轮即超时（原代码复现 2/2）；放宽为 1s、延迟客户端 10s，语义不变 | 该测试本身 | — |
+| 17 | 出版信息补查后仍为空，模型错误否认真实 ISBN 或编造来源 URL | v0.69 | `9ba9cc2` | 真机搜索列表显示复杂单消息让检索偏向作者；分离合同与图书查询，百炼官方事实请求改用平台搜索编号绑定，定价明确带币种字符串；不迁移其他 endpoint 的凭据 | `AICompletionClientTests`、`AIEnrichmentServiceTests`、`AIEnrichmentContractTests` | 规格第 27 节、实施计划 6.16 |
+| 18 | 《不绝文脉》AI补全很慢（144.6s）且什么都没补上 | v0.69 | `de62bd5` | 身份不匹配后仍"带失败原因重写"（身份是固定输入，重写必然再失败，真机 3 次重写 0 次挽回），白耗一次完整 AI简介生成；改为身份不匹配直接结束 | `introductionIdentityMismatchDoesNotRetry` | 规格第 28 节 |
+| 19 | 译著（作者「[美] 艾恺」）AI 身份校验误拒 | v0.69 | `de62bd5` | 作者归一化只去标点，`[美] 艾恺`→`美艾恺` ≠ `艾恺`；改为去掉前置国籍/朝代标注与中文名后的外文原名括注（整名在括号内、拉丁姓名后括注不剥离） | `authorMatchingIgnoresNationalityAndForeignNameAnnotations`、`authorAnnotationStrippingKeepsRealNameComparison` | 规格第 28 节 |
+| 20 | 事实检索返回《不绝文脉：芝大中华文明课》被拒，界面只显示 `验证拒绝: identityMismatch` | v0.69 | `de62bd5` | 事实检索沿用精确书名，AI简介却已接受 ISBN 锚定的冒号副标题；错误以 `String(describing:)` 显示枚举名。改为事实检索在 ISBN 等价且已知作者一致时接受冒号副标题；提示指出具体差异项及两侧取值，并按字段标注"未采用" | `retrievalAcceptsColonSubtitleAnchoredByISBN`、`identityMismatchDescribesTheDifferingField`、`factIdentityMismatchIsRecordedOnRequestedFields` | 规格第 28 节 |
+| 21 | 微信读书每次回到前台都重跑全量同步 + AI补全（单份日志 49 次） | v0.69 | `de62bd5` | App 退后台时 AI 请求被断开（`NWError` POSIX 57/53），旧分类把未识别的 `NWError` 当致命失败 → 写 `result.error` → `lastSyncDate` 只在无 error 时更新 → 同步时间停在 10-08。改为 `NWError`（TLS 除外）可重试；AI 中止改记 `aiStopReason`，不阻止记录同步时间 | `networkDropIsRetryable`、`tlsFailureStaysFatal`、`syncCompletionIgnoresAIStopReason` | 规格第 28 节 |
+| 22 | 全量测试偶发失败（非用户可见） | v0.69 | `de62bd5` | `publicationFollowUpDeadlinePreservesFirstFacts` 只给 100ms 事实预算，全量并行负载下首轮即超时（原代码复现 2/2）；放宽为 1s、延迟客户端 10s，语义不变 | 该测试本身 | — |
 
 2026-09-26《南怀瑾的最后100天》补充截图后已复现上述两个来源误报；AI 成功空事实结果改为“已匹配，暂无可补全字段”。抓取的豆瓣页没有出版日期、页数和定价，Goodreads 结构化页数为 0；不把来源缺字段归咎于日期解析。随后通过手机内只读诊断复现并修复检索方向及来源绑定，两次真实调用均返回日期与人民币定价（见 6.16）；模型页数 376 与另一书店 356 的差异仍需实书核实。Open Library TLS 失败仍按可重试处理。
 
