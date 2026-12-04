@@ -355,7 +355,7 @@ struct AddBookView: View {
                     }
                 }
             } else {
-                lookupError = "未找到该 ISBN 对应的书籍信息"
+                lookupError = "未找到该 ISBN 对应的书籍信息。ISBN 已保留，请填写书名和作者后保存，或尝试智能补全。"
             }
         } catch {
             lookupError = "查询失败：\(error.localizedDescription)"

@@ -2,20 +2,22 @@ import Foundation
 
 enum BookMetadataSource: String, CaseIterable, Sendable {
     case douban = "豆瓣"
+    case dangdang = "当当"
     case goodreads = "Goodreads"
     case openLibrary = "Open Library"
 
     fileprivate var priority: Int {
         switch self {
         case .douban: return 0
-        case .goodreads: return 1
-        case .openLibrary: return 2
+        case .dangdang: return 1
+        case .goodreads: return 2
+        case .openLibrary: return 3
         }
     }
 
     var allowedFields: Set<EnrichmentField> {
         switch self {
-        case .douban:
+        case .douban, .dangdang:
             return Set(EnrichmentField.allCases).subtracting([.aiIntroduction])
         case .goodreads:
             return [.title, .author, .publisher, .publishDate, .totalPages, .price,

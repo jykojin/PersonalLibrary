@@ -523,7 +523,7 @@ struct EditBookView: View {
         } header: {
             Text("数据补全")
         } footer: {
-            Text("普通补全按豆瓣 → Goodreads → Open Library 查询，并在已配置时自动使用 AI 补齐；AI智能补全会跳过普通来源。")
+            Text("普通补全按豆瓣 → 当当 → Goodreads → Open Library 查询，并在已配置时自动使用 AI 补齐；AI智能补全会跳过普通来源。")
                 .font(.caption2)
         }
     }

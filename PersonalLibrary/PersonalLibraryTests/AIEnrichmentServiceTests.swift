@@ -299,6 +299,12 @@ struct AIEnrichmentServiceTests {
             return
         }
         #expect(message.contains("超时"))
+        // A hard deadline returns before the cancelled client's catch necessarily runs.
+        let clock = ContinuousClock()
+        let cancellationDeadline = clock.now.advanced(by: .seconds(1))
+        while !(await client.wasCancelled), clock.now < cancellationDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(await client.wasCancelled)
     }
 

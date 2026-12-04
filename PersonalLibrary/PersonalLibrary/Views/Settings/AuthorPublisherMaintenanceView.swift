@@ -168,7 +168,7 @@ struct DataMaintenanceView: View {
             } header: {
                 Text("信息补全")
             } footer: {
-                Text("普通补全按豆瓣 → Goodreads → Open Library 处理纸质书，并自动使用 AI 兜底；AI 批量补全适用于所有未归档载体。")
+                Text("普通补全按豆瓣 → 当当 → Goodreads → Open Library 处理纸质书，并自动使用 AI 兜底；AI 批量补全适用于所有未归档载体。")
             }
 
             // 进度区域

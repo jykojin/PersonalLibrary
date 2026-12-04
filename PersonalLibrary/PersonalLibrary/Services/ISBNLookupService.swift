@@ -95,30 +95,30 @@ actor ISBNLookupService {
             return nil  // 格式无效，不发起 API 请求
         }
 
-        // 优先：豆瓣 ISBN 查询（中文书覆盖率最高）
-        if let result = try await lookupFromDouban(isbn: cleanISBN),
-           isVerifiedISBNResult(result, requestedISBN: cleanISBN) {
-            return result
+        let lookups: [() async throws -> ISBNLookupResult?] = [
+            { try await self.lookupFromDouban(isbn: cleanISBN) },
+            { try await self.lookupFromDangdang(isbn: cleanISBN) },
+            { try await self.lookupFromOpenLibrary(isbn: cleanISBN) },
+            { try await self.lookupFromGoogleBooks(isbn: cleanISBN) },
+            { try await self.lookupFromGoodreads(isbn: cleanISBN) }
+        ]
+        var firstError: Error?
+        for lookup in lookups {
+            try Task.checkCancellation()
+            do {
+                if let result = try await lookup(),
+                   isVerifiedISBNResult(result, requestedISBN: cleanISBN) {
+                    return result
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                if firstError == nil { firstError = error }
+            }
         }
-
-        // 备选：Open Library API
-        if let result = try await lookupFromOpenLibrary(isbn: cleanISBN),
-           isVerifiedISBNResult(result, requestedISBN: cleanISBN) {
-            return result
-        }
-
-        // 备选：Google Books API
-        if let result = try await lookupFromGoogleBooks(isbn: cleanISBN),
-           isVerifiedISBNResult(result, requestedISBN: cleanISBN) {
-            return result
-        }
-
-        // 备选：Goodreads（英文书覆盖率高）
-        if let result = try await lookupFromGoodreads(isbn: cleanISBN),
-           isVerifiedISBNResult(result, requestedISBN: cleanISBN) {
-            return result
-        }
-
+        // 某个来源暂时失败不能挡住当当；全部无结果时仍保留实际错误。
+        if let firstError { throw firstError }
         return nil
     }
 
@@ -128,6 +128,14 @@ actor ISBNLookupService {
     ) -> Bool {
         result.isbnIsSourceVerified
             && BookIdentityMatcher.isbnMatches(requestedISBN, result.isbn)
+    }
+
+    func lookupFromDangdang(isbn: String, title: String = "", author: String = "") async throws -> ISBNLookupResult? {
+        try await DangdangLookupService(httpClient: httpClient).lookup(isbn: isbn, title: title, author: author)
+    }
+
+    func searchDangdangByTitle(title: String, author: String) async throws -> ISBNLookupResult? {
+        try await DangdangLookupService(httpClient: httpClient).lookup(title: title, author: author)
     }
 
     // MARK: - 豆瓣 ISBN 查询

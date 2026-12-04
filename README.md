@@ -8,8 +8,8 @@
 ### 图书管理
 - **多类型** — 纸质书 / 电子书 / 有声书
 - **多入口添加** — 手动 / 扫码 / Excel 导入 / 微信读书同步
-- **扫码录入** — 扫描 ISBN 条形码自动获取书籍信息
-- **统一智能补全** — 单本、批量、添加和编辑共用同一能力，按豆瓣 → Goodreads → Open Library 顺序只补空值
+- **扫码录入** — 扫描 ISBN 条形码自动获取书籍信息，豆瓣未命中时继续查询当当等来源
+- **统一智能补全** — 单本、批量、添加和编辑共用同一能力，按豆瓣 → 当当 → Goodreads → Open Library 顺序只补空值
 - **AI 智能补全** — 普通来源仍有空缺时可继续联网核实；也可单独触发，并生成经来源和内容规则校验的「AI简介」，内容会按图书特点从综合情况、主题与写法、阅读体验、推荐与延伸等方向灵活组织
 - **后台连续性** — 添加、编辑和批量补全切到后台时不会主动取消，并使用 iOS 短时后台额度；回到前台可继续，用户仍可明确停止
 
@@ -59,7 +59,7 @@
 | 安全存储 | Keychain Services |
 | 网络 | URLSession (async/await) |
 | 并发 | Swift Concurrency (actors, TaskGroup) |
-| 测试 | Swift Testing framework（615 个单元/集成测试 + 3 个 UI 测试） |
+| 测试 | Swift Testing framework（632 个单元/集成测试 + 3 个 UI 测试） |
 
 ## 项目结构
 
@@ -76,7 +76,7 @@ PersonalLibrary/
 │   ├── ISBNLookupService.swift     # 多源 ISBN 查询 + DoubanRateLimiter
 │   ├── DoubanDescriptionFetcher.swift  # 豆瓣 HTML 解析
 │   ├── AIConfig.swift              # AI 平台、Endpoint、模型与安全存储配置
-│   ├── Enrichment/                 # 统一补全协调器、普通来源与 AI 证据/内容校验
+│   ├── Enrichment/                 # 统一补全协调器、当当网页解析、普通来源与 AI 证据/内容校验
 │   ├── CoverFetchService.swift     # 封面下载与缓存
 │   ├── WeReadService.swift         # 微信读书 Web API
 │   ├── WeReadSkillProvider.swift   # 微信读书 Skill API
@@ -152,14 +152,14 @@ xcodebuild -scheme PersonalLibrary \
 
 ## 测试
 
-Swift Testing 框架，当前共 615 个单元/集成测试和 3 个 UI 测试，0 失败（2026-11-01）；应用目标行覆盖率 25.04%（8135/32485，2026-09-22 最终全量模拟器测试），覆盖：
+Swift Testing 框架，当前共 632 个单元/集成测试和 3 个 UI 测试，0 失败、0 跳过（2026-11-24）；当当接入的正式审查与验证见 [审查报告](docs/reviews/2026-11-24-dangdang-code-review.md)。应用目标行覆盖率 25.04%（8135/32485，2026-09-22 最终全量模拟器测试），覆盖：
 
 - 数据模型与枚举逻辑
 - 微信读书 Web/Skill 双源同步
 - 增量同步去重与字段保护
 - 取消传播与并发控制
 - ISBN 多源查询解析
-- 豆瓣 → Goodreads → Open Library 顺序、译者提取和串书拒绝
+- 豆瓣 → 当当 → Goodreads → Open Library 顺序、译者提取和串书拒绝
 - AI Endpoint、平台请求体、错误分类、证据验证和 AI简介合同
 - 单本/批量/微信读书统一补全、取消传播和时间戳策略
 - 页面生命周期与 iOS 短时后台执行租约
@@ -203,3 +203,7 @@ AI 智能补全在“设置 → 导入导出与 AI → AI 智能补全”中配�
 ## License
 
 [MIT](LICENSE) © 2026 jykojin
+
+## 开发中：当当书目来源
+
+扫码 ISBN 查询与普通智能补全增加当当。优先采用自营原页；第三方商品需核对来源 ISBN 和已知书名、作者，不自动采用第三方定价。兼容桌面/移动详情和 GB18030，过滤默认日期与页数，出版字段冲突时留空。字段仍只补空值，来源状态在原有补全结果中展示。详情见 `docs/superpowers/specs/2026-11-23-dangdang-source-design.md`。

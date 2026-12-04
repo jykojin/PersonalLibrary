@@ -12,7 +12,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 核心诉求（从需求与历史归纳）：
 - **录入省事**：扫码 ISBN / 手动 / Excel 批量导入 / **从微信读书同步**。
-- **信息齐全**：统一按豆瓣 → Goodreads → Open Library 补全空缺事实字段，再由可选的联网 AI 核实剩余空值并生成「AI简介」；Open Library 不提供图书简介或作者简介。
+- **信息齐全**：统一按豆瓣 → 当当 → Goodreads → Open Library 补全空缺事实字段，再由可选的联网 AI 核实剩余空值并生成「AI简介」；Open Library 不提供图书简介或作者简介。
 - **微信读书深度集成**：同步书架、阅读进度/时长、状态、**划线/笔记**，并能**增量**同步（少请求、少发热）。
 - **数据自主**：本地 SwiftData（可选 iCloud/CloudKit），支持导出（TSV/XLSX）和整库备份/恢复。
 - **流畅**：大书库（数千本）下列表滚动、详情打开、输入都不能卡。
@@ -27,7 +27,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 | 书架 | `Views/Bookshelf/`, `Models/Bookshelf` | 卡片式 Dashboard，书数排除已归档 |
 | 阅读记录/统计 | `Views/Reading/*`, `Models/ReadingRecord` | 记录阅读会话；详情页"阅读时间线"(加入→开始→累计时长→读完)；统计 Dashboard(分段图表，懒加载) |
 | 扫码 | `Views/Scanner/BarcodeScannerView` | 摄像头扫 ISBN |
-| ISBN/资料补全 | `EnrichmentCoordinator`, `Services/Enrichment/*`, `ISBNLookupService`, `DoubanDescriptionFetcher` | 添加、编辑、单本、批量和微信读书共用 `BookDraft` 原子能力；普通来源顺序为豆瓣 → Goodreads → Open Library，AI 只补剩余空值 |
+| ISBN/资料补全 | `EnrichmentCoordinator`, `Services/Enrichment/*`, `ISBNLookupService`, `DoubanDescriptionFetcher` | 添加、编辑、单本、批量和微信读书共用 `BookDraft` 原子能力；普通来源顺序为豆瓣 → 当当 → Goodreads → Open Library，AI 只补剩余空值 |
 | AI 配置与简介 | `AIConfig`, `AISettingsView`, `AIEnrichmentService` | API Key 存 Keychain；支持百炼及常见 OpenAI 兼容平台；联网核实事实字段并生成建议 1000–1100 字的「AI简介」，可靠的精炼正文不因低于目标字数被拒绝 |
 | 出版日期规范化 | `PublicationDateParser`, `ExcelImportExportService`, `PublicationDateMigration` | 补全、表单和 Excel 共用 UTC 公历解析；支持常见中英文/分隔符格式，启动时幂等修复可确定还原的旧 Excel 异常非空日期 |
 | 封面抓取 | `CoverFetchService`, `CoverImageProcessor` | 豆瓣/OpenLibrary 多源；限流；**统一压缩略图**(见踩坑) |
@@ -448,3 +448,13 @@ SwiftUI 只让最后一个（AI介绍）生效。第三个 importer 是 v0.65 �
 **不要再跑 `archive` / `clear`**（会清掉已完成的介绍），直接
 `export-batches --only-empty` 重新切批。重新切批后批次号会重排，
 旧的 `text/batch_NNN.txt` 会和新的 `in/batch_NNN.json` 对不上 —— 先把旧稿件挪走备份。
+
+## 当当接入（开发中，2026-11-23）
+
+用户要求增加当当作为扫码与普通补全来源。普通顺序为豆瓣 → 当当 → Goodreads → Open Library；扫码顺序为豆瓣 → 当当 → Open Library → Google Books → Goodreads。复用 `DangdangLookupService` 和 `HTTPDataClient`，不增加 Book 字段。优先自营，第三方定价不自动采用；在优先证据级内检测候选出版日期/页数冲突并留空（有自营则只比较自营，否则比较第三方）。真实候选提取来源侧 ISBN，移动页字段缺失时允许从原页题名核实号码，不拿请求 ISBN 自证。默认1970-01-01日期和1页不写入。需求、验证约束见 `docs/superpowers/specs/2026-11-23-dangdang-source-design.md`。
+
+验证：2026-11-23 完整构建与630项单元/集成/UI测试通过（3项UI），新增12条当当回归。模拟器真实联网查询9787547878620取得《解球II：伊斯灵顿战术室》，临时探针1项通过；日常测试不依赖外网。未发布或安装手机。
+
+2026-11-24 正式审查与最终验证：Standards、Spec 两个独立方向复核通过。修复自营候选出版日期/页数冲突未检测、桌面访问错误被移动回退掩盖、简介推荐书 ISBN 被误当成当前商品凭据；补齐合法正文包含验证字样与移动 ISBN 为“无”的边界回归。当当现有17条测试方法。全量发现既有 AI 超时测试立即观察取消标记存在时序竞争，改为最多1秒等待并保留原取消断言，生产代码不变。最终完整 build + test 通过：632项单元/集成 + 3项UI，共635项、0失败、0跳过。报告见 [当当代码审查](docs/reviews/2026-11-24-dangdang-code-review.md)；仍为未提交、未发布改动。
+
+2026-11-26 真机安装：按用户要求，通过有线连接将包含当当接入的0.69开发版覆盖安装到“多洛霍夫”iPhone 14 Plus（iOS 27.2）。当前改动Swift源码与11月24日通过测试、审查的v4快照一致；临时工程真机签名build成功，codesign校验通过。沿用`com.joe.PersonalLibrary`应用标识，手机安装前为0.68，安装后核实为0.69，并成功启动。未卸载旧应用，未提交或发布；本次未手动测试摄像头扫码。

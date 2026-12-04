@@ -28,6 +28,8 @@ struct ISBNMetadataSourceAdapter: MetadataSourceLookup, Sendable {
                 switch source {
                 case .douban:
                     result = try await service.lookupFromDouban(isbn: cleanISBN)
+                case .dangdang:
+                    result = try await service.lookupFromDangdang(isbn: cleanISBN, title: draft.title, author: draft.author)
                 case .goodreads:
                     result = try await service.lookupFromGoodreads(isbn: cleanISBN)
                 case .openLibrary:
@@ -44,7 +46,8 @@ struct ISBNMetadataSourceAdapter: MetadataSourceLookup, Sendable {
                         requestedISBN: cleanISBN,
                         candidateTitle: result.title,
                         candidateAuthor: result.author,
-                        candidateISBN: result.isbn
+                        candidateISBN: result.isbn,
+                        titleMatchPolicy: source == .dangdang ? .explicitSubtitleWithISBN : .exact
                     ) {
                         isbnValidationRejection = .validationRejected("ISBN 候选书名或作者身份不符")
                     } else {
@@ -91,6 +94,8 @@ struct ISBNMetadataSourceAdapter: MetadataSourceLookup, Sendable {
                 }
             case .goodreads:
                 result = try await service.searchGoodreadsByTitle(title: draft.title, author: draft.author)
+            case .dangdang:
+                result = try await service.searchDangdangByTitle(title: draft.title, author: draft.author)
             case .openLibrary:
                 result = try await service.searchOpenLibraryByTitle(title: draft.title, author: draft.author)
             }
