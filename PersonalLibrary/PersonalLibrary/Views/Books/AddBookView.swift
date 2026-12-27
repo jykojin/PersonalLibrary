@@ -8,8 +8,6 @@ struct AddBookView: View {
 
     @Query(sort: \Bookshelf.sortOrder) private var bookshelves: [Bookshelf]
 
-    @AppStorage(EnrichmentPreference.storageKey) private var preference = EnrichmentPreference.combined
-
     // ISBN 扫描
     @State private var form = AddBookISBNForm()
     @State private var isbnLookupTask: Task<Void, Never>?
@@ -98,7 +96,7 @@ struct AddBookView: View {
                 } header: {
                     Text("扫描 / 输入 ISBN")
                 } footer: {
-                    if preference != .traditional && aiAvailability.isAvailable {
+                    if aiAvailability.isAvailable {
                         Text("扫码后先查书目和封面，再自动用 AI 补书目和简介，会消耗所选平台的 Token。")
                     }
                 }
@@ -318,7 +316,7 @@ struct AddBookView: View {
             fetch: { try await lookupService.lookup(isbn: $0) },
             download: { await CoverFetchService.shared.downloadWithReferer(urlStr: $0) },
             localAuthorDescription: findLocalAuthorDescription,
-            afterScan: scanned && preference != .traditional && aiAvailability.isAvailable ? {
+            afterScan: scanned && aiAvailability.isAvailable ? {
                 if aiAvailability.isAvailable {
                     startSmartFill(mode: .aiOnly, scannedCover: form.hasAutomaticCover && form.fields.coverImageData != nil)
                 }

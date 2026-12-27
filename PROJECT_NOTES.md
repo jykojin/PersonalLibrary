@@ -2,7 +2,7 @@
 
 > 本文是面向开发者（及 AI 协作）的**知识沉淀**：当前功能全景、架构、关键设计决策与踩坑、版本演进。
 > 与其它文档分工：`README.md` 对外介绍、`SETUP.md` 建工程步骤、`CLAUDE.md` 协作纪律与权限。**本文不重复这些，只记"为什么这么做 / 坑在哪"。**
-> 最后更新于 2026-12-27（v0.72）。第 6 节的早期里程碑沿用标签重排前的开发编号，正式版本以 Git 标签为准（见 `7f7183e`）。
+> 最后更新于 2026-12-27（v0.721）。第 6 节的早期里程碑沿用标签重排前的开发编号，正式版本以 Git 标签为准（见 `7f7183e`）。
 
 ---
 
@@ -12,6 +12,8 @@
 
 - **iPhone 14 Plus 是测试机**，后续测试包安装、问题复现和真机回归默认使用这台设备。
 - **iPhone 18 Pro 是生产环境**，承载日常使用的正式书库。
+
+**v0.721（构建 1）** 扫码录入独立于「智能数据补全方式」，AI 可用时自动接续补全。iPhone 14 Plus 已通过 20 项扫码相关回归测试。
 
 **v0.72（构建 1）** 新增重复图书详情跳转、持久化补全方式、按载体启动批量补全。测试与安全审查见 [v0.72 交接记录](docs/reviews/2026-12-27-v072-handoff.md)。
 
@@ -41,9 +43,9 @@
 
 ### 新书从录入到补全
 
-| 用户操作 | v0.72 行为 |
+| 用户操作 | v0.721 行为 |
 | --- | --- |
-| 扫条码 | 遇到相同 ISBN 与载体时直接打开已有详情，保存时也执行此检查。未命中时继续查询。依次查豆瓣、当当、Open Library、Google Books、Goodreads，第一条 ISBN 匹配的记录即结束网站查询，有封面地址便尝试下载。设置允许 AI 且配置可用时，扫码流程随后自动开始一次「书目和简介」，网站查无记录也可按 ISBN 继续。 [ISBN 查询](PersonalLibrary/PersonalLibrary/Services/ISBNLookupService.swift) · [表单取图与合并](PersonalLibrary/PersonalLibrary/Views/Books/AddBookISBNForm.swift) |
+| 扫条码 | 遇到相同 ISBN 与载体时直接打开已有详情，保存时也执行此检查。未命中时继续查询。依次查豆瓣、当当、Open Library、Google Books、Goodreads，第一条 ISBN 匹配的记录即结束网站查询，有封面地址便尝试下载。扫码独立于「智能数据补全方式」。AI 配置可用时，扫码流程随后自动开始一次「书目和简介」，网站查无记录也可按 ISBN 继续。 [ISBN 查询](PersonalLibrary/PersonalLibrary/Services/ISBNLookupService.swift) · [表单取图与合并](PersonalLibrary/PersonalLibrary/Views/Books/AddBookISBNForm.swift) |
 | 手填书名、作者或 ISBN | 有书名或 ISBN 即可手动启动补全。手输 ISBN 后点「查询书籍信息」会查上述五站，再由用户决定何时调用 AI。 |
 | 点「智能补全」并选择传统或组合方式 | 先复用同作者的本地简介，再按豆瓣、当当、Goodreads、Open Library 的顺序查剩余字段。组合方式下有可用 AI 配置且仍有缺项时，继续核实书目或生成简介。 [补全协调器](PersonalLibrary/PersonalLibrary/Services/Enrichment/EnrichmentCoordinator.swift) |
 | 选 AI 方式后点「智能补全」 | 默认「书目和简介」先核实缺失书目，必要时补查出版资料，再生成缺失的 AI 简介。可改选「仅补书目」或「仅生成简介」。只有简介校验失败时，点「仅重试简介」会直接发起简介任务。 [范围及结果提示](PersonalLibrary/PersonalLibrary/Views/Components/EnrichmentFormSection.swift) |
@@ -231,6 +233,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ## 6. 版本演进时间线（按里程碑）
 
+- **v0.721（2026-12-27）** 恢复扫码查书后按 AI 可用性接续补全。手动补全与批量工具仍使用设置中的方式。
 - **v0.72（2026-12-27）** 新增与编辑统一补全入口，批量执行分为纸质书和电子书。组合批次按各阶段完成标记续查，ISBN 查重兼容不同载体混用带连字符和纯数字的写法。
 
 
@@ -289,7 +292,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ---
 
-## 9. 修复追踪表（v0.59–v0.72，2026-08-09 ~ 12-27）
+## 9. 修复追踪表（v0.59–v0.721，2026-08-09 ~ 12-27）
 
 记录各版本集中排查的问题。每行给出 **症状 → 版本 → commit → 根因 → 防护测试**，
 细节见第 4 节对应小节。查历史时从这张表入手，比翻 git log 快。
