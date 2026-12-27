@@ -20,7 +20,8 @@ struct AddBookView: View {
     @State private var otherEditionHint: String?
 
     // 智能补全
-    @State private var isSmartFilling = false
+    @State private var smartFillID: UUID?
+    private var isSmartFilling: Bool { smartFillID != nil }
     @State private var smartFillProgress = ""
     @State private var smartFillResult: EnrichmentFormResult?
     @State private var pendingFacts: EnrichmentOutcome?
@@ -45,7 +46,7 @@ struct AddBookView: View {
         NavigationStack {
             Form {
                 // MARK: - ISBN 扫描区域
-                Section("扫描 / 输入 ISBN") {
+                Section {
                     HStack {
                         TextField("ISBN", text: $form.fields.isbn)
                             .keyboardType(.numberPad)
@@ -72,7 +73,14 @@ struct AddBookView: View {
                             }
                         }
                     }
-                    .disabled(form.fields.isbn.isEmpty || form.isLookingUp)
+                    .disabled(form.fields.isbn.isEmpty || form.isLookingUp || isSmartFilling)
+
+                    if form.isWaitingForScanAI {
+                        Button("停止查询并保留已查资料") {
+                            isbnLookupTask?.cancel()
+                            form.invalidate()
+                        }
+                    }
 
                     if let error = form.lookupError {
                         Text(error)
@@ -85,6 +93,12 @@ struct AddBookView: View {
                         Label(hint, systemImage: "info.circle")
                             .font(.caption)
                             .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("扫描 / 输入 ISBN")
+                } footer: {
+                    if aiAvailability.isAvailable {
+                        Text("扫码后先查书目和封面，再自动用 AI 补书目和简介，会消耗所选平台的 Token。")
                     }
                 }
 
@@ -138,9 +152,10 @@ struct AddBookView: View {
                                                publicationDateText: form.fields.publishDateText)
                     },
                     result: smartFillResult,
-                    start: startSmartFill,
+                    start: { startSmartFill(mode: $0) },
                     stop: { smartFillTask?.cancel() }
                 )
+                .disabled(form.isWaitingForScanAI)
 
                 // MARK: - 类型 & 状态
                 Section("类型与状态") {
@@ -225,10 +240,10 @@ struct AddBookView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saveState.isSaving ? "正在保存…" : "保存") { saveBook() }
-                        .disabled(form.fields.title.isEmpty || form.fields.author.isEmpty || isSmartFilling || saveState.isSaving)
+                        .disabled(!form.canSave || isSmartFilling || saveState.isSaving)
                 }
             }
-            .interactiveDismissDisabled(isSmartFilling || saveState.isSaving)
+            .interactiveDismissDisabled(isSmartFilling || form.isWaitingForScanAI || saveState.isSaving)
             .alert("添加图书失败", isPresented: Binding(get: { saveState.error != nil }, set: { if !$0 { saveState.error = nil } })) {
                 Button("知道了") { saveState.error = nil }
             } message: {
@@ -239,12 +254,13 @@ struct AddBookView: View {
                     guard !code.isEmpty else { return }
                     scannedISBN = code
                     form.fields.isbn = code
-                    startLookup(isbn: code)
+                    startLookup(isbn: code, scanned: true)
                 }
             }
             .sheet(isPresented: $showWebSearch) {
                 CoverWebSearchView(bookTitle: form.fields.title, bookAuthor: form.fields.author) { imageData in
                     form.selectCover(imageData)
+                    smartFillResult?.coverStatus = nil
                 }
             }
             .onDisappear {
@@ -269,13 +285,20 @@ struct AddBookView: View {
 
     // MARK: - ISBN Lookup
 
-    private func startLookup(isbn: String) {
+    private func startLookup(isbn: String, scanned: Bool = false) {
         isbnLookupTask?.cancel()
         form.invalidate()
-        isbnLookupTask = Task { await performLookup(isbn: isbn) }
+        if scanned {
+            smartFillTask?.cancel()
+            smartFillID = nil
+            smartFillTask = nil
+            smartFillResult = nil
+            pendingFacts = nil
+        }
+        isbnLookupTask = Task { await performLookup(isbn: isbn, scanned: scanned) }
     }
 
-    private func performLookup(isbn requestedISBN: String) async {
+    private func performLookup(isbn requestedISBN: String, scanned: Bool) async {
         guard !requestedISBN.isEmpty, requestedISBN == form.fields.isbn, !Task.isCancelled else { return }
 
         // ISBN 去重检查：只有"同 ISBN + 同载体"才算重复。
@@ -300,43 +323,67 @@ struct AddBookView: View {
             isbn: requestedISBN,
             fetch: { try await lookupService.lookup(isbn: $0) },
             download: { await CoverFetchService.shared.downloadWithReferer(urlStr: $0) },
-            localAuthorDescription: findLocalAuthorDescription
+            localAuthorDescription: findLocalAuthorDescription,
+            afterScan: scanned && aiAvailability.isAvailable ? {
+                if aiAvailability.isAvailable {
+                    startSmartFill(mode: .aiOnly, scannedCover: form.hasAutomaticCover && form.fields.coverImageData != nil)
+                }
+            } : nil
         )
     }
 
-    // MARK: - Smart Fill (手动触发，走书名搜索)
+    // MARK: - Smart Fill
 
-    private func startSmartFill(mode: EnrichmentMode) {
-        guard smartFillTask == nil, EnrichmentEntryPolicy.canStart(title: form.fields.title, isbn: form.fields.isbn) else { return }
-        smartFillTask = Task { await performSmartFill(mode: mode) }
-    }
-
-    private func performSmartFill(mode: EnrichmentMode = .full) async {
-        isSmartFilling = true
+    private func startSmartFill(mode: EnrichmentMode, scannedCover: Bool = false) {
+        guard smartFillTask == nil, !form.isWaitingForScanAI,
+              EnrichmentEntryPolicy.canStart(title: form.fields.title, isbn: form.fields.isbn) else { return }
+        let id = UUID()
+        let generation = form.identityGeneration
+        let draft = makeEnrichmentDraft()
+        smartFillID = id
         smartFillProgress = "正在检查缺失资料…"
         smartFillResult = nil
-        defer {
-            isSmartFilling = false
-            pendingFacts = nil
-            smartFillTask = nil
+        smartFillTask = Task {
+            await performSmartFill(mode: mode, draft: draft, id: id, generation: generation, scannedCover: scannedCover)
         }
+    }
 
-        let draft = makeEnrichmentDraft()
-        let outcome = await EnrichmentBackgroundExecution().run(
+    private func performSmartFill(mode: EnrichmentMode, draft: BookDraft, id: UUID, generation: UUID, scannedCover: Bool) async {
+        func isCurrent() -> Bool { smartFillID == id && form.identityGeneration == generation }
+        defer {
+            if smartFillID == id {
+                smartFillID = nil
+                pendingFacts = nil
+                smartFillTask = nil
+            }
+        }
+        guard isCurrent(), !Task.isCancelled else { return }
+
+        let (outcome, initialCover) = await EnrichmentBackgroundExecution().run(
             named: mode == .full ? "智能补全书籍信息" : "AI智能补全"
         ) {
+            async let cover = form.fetchMissingCover(mode: mode)
             let coordinator = EnrichmentCoordinator.live(
-                onVerifiedFacts: { pendingFacts = EnrichmentOutcome(originalDraft: draft, draft: $0) },
-                onProgress: { smartFillProgress = $0 }
+                onVerifiedFacts: { facts in
+                    if isCurrent() { pendingFacts = EnrichmentOutcome(originalDraft: draft, draft: facts) }
+                },
+                onProgress: { progress in
+                    if isCurrent() { smartFillProgress = progress }
+                }
             )
-            return await coordinator.enrich(
+            let result = await coordinator.enrich(
                 draft,
                 mode: mode,
                 lookupLocalAuthorDescription: findLocalAuthorDescription(for:)
             )
+            if isCurrent(), mode != .aiIntroductionOnly, form.fields.coverImageData == nil, !Task.isCancelled {
+                smartFillProgress = "正在查询书目封面…"
+            }
+            return await (result, cover)
         }
         let current = makeEnrichmentDraft()
-        guard var appliedOutcome = current.applyingFormOutcome(
+        guard smartFillID == id else { return }
+        guard isCurrent(), var appliedOutcome = current.applyingFormOutcome(
             outcome, pageText: form.fields.totalPages, publicationDateText: form.fields.publishDateText
         ) else {
             smartFillResult = .identityChanged(current: current)
@@ -346,7 +393,26 @@ struct AddBookView: View {
         form.applyEnrichedDraft(appliedOutcome)
         enrichmentCommitMarkers.record(appliedOutcome, mode: mode)
 
-        smartFillResult = EnrichmentFormResult(outcome: outcome, applied: appliedOutcome, mode: mode)
+        var coverStatus = initialCover
+        // 补到作者后，原本只有书名的同名候选现在有机会核实。
+        if coverStatus == .notFound, BookIdentityMatcher.normalizedISBN(draft.isbn) == nil,
+           appliedOutcome.draft.identity != current.identity, !Task.isCancelled {
+            smartFillProgress = "正在按补全后的书目查找封面…"
+            coverStatus = await form.fetchMissingCover(mode: mode)
+        }
+        guard smartFillID == id else { return }
+        guard isCurrent(), makeEnrichmentDraft().identity == appliedOutcome.draft.identity else {
+            smartFillResult = .identityChanged(current: makeEnrichmentDraft())
+            return
+        }
+        if Task.isCancelled { appliedOutcome.termination = .cancelled }
+        var result = EnrichmentFormResult(outcome: outcome, applied: appliedOutcome, mode: mode)
+        if form.fields.coverImageData == nil {
+            if !Task.isCancelled, coverStatus != .found { result.coverStatus = coverStatus }
+        } else if form.hasAutomaticCover, scannedCover || coverStatus == .found {
+            result.coverStatus = .found
+        }
+        smartFillResult = result
     }
 
     private func makeEnrichmentDraft() -> BookDraft {

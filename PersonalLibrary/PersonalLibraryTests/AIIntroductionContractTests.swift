@@ -4,6 +4,41 @@ import Testing
 
 @Suite("AI Introduction Contract Tests")
 struct AIIntroductionContractTests {
+    @Test("福尔摩斯的普通题名与文库本题名可用同一 ISBN 和作者核实", arguments: [
+        ("福尔摩斯探案全集", "文库本福尔摩斯探案全集"),
+        ("文库本福尔摩斯探案全集", "福尔摩斯探案全集")
+    ])
+    func acceptsVerifiedBunkoIntroduction(libraryTitle: String, matchedTitle: String) throws {
+        let isbn = "9787559892973"
+        let draft = BookDraft(title: libraryTitle, author: "[英] 亚瑟·柯南·道尔", isbn: isbn)
+        let json = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 450),
+            title: matchedTitle, author: "亚瑟·柯南·道尔", isbn: isbn, bodyTitle: "文库本福尔摩斯探案全集"
+        )
+
+        let result = try AIIntroductionContract.validateResponse(json, for: draft, endpoint: AIPlatformPreset.bailian.defaultEndpoint)
+        #expect(result.text.contains("《文库本福尔摩斯探案全集》"))
+    }
+
+    @Test("正式书名中的套装册数可以由同版目录补充", arguments: [
+        ("福尔摩斯探案全集", "福尔摩斯探案全集（文库本，全九种）", "福尔摩斯探案全集"),
+        ("文库本福尔摩斯探案全集", "文库本福尔摩斯探案全集（全九种）", "文库本福尔摩斯探案全集"),
+        ("福尔摩斯探案全集", "文库本福尔摩斯探案全集(共9册)", "文库本福尔摩斯探案全集"),
+        ("福尔摩斯探案全集", "文库本福尔摩斯探案全集（全9种）", "文库本福尔摩斯探案全集"),
+        ("文库本福尔摩斯探案全集（全九册）", "福尔摩斯探案全集（共9册）", "文库本福尔摩斯探案全集")
+    ])
+    func acceptsMatchingSetInformation(libraryTitle: String, matchedTitle: String, bodyTitle: String) throws {
+        let isbn = "9787559892973"
+        let draft = BookDraft(title: libraryTitle, author: "[英] 亚瑟·柯南·道尔", isbn: isbn)
+        let json = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 450),
+            title: matchedTitle, author: "[英] 亚瑟·柯南·道尔", isbn: isbn, bodyTitle: bodyTitle
+        )
+
+        let result = try AIIntroductionContract.validateResponse(json, for: draft, endpoint: AIPlatformPreset.bailian.defaultEndpoint)
+        #expect(result.text.contains("《\(bodyTitle)》"))
+    }
+
     @Test("已按 ISBN 核实的《中国思想史》三卷本可在简介引用作品名，不能用单卷代替")
     func threeVolumeSetAcceptsVerifiedWorkTitle() throws {
         let title = "中国思想史（修订本）（三卷本）"
@@ -24,6 +59,22 @@ struct AIIntroductionContractTests {
 
         let result = try AIIntroductionContract.validateResponse(json, for: draft, endpoint: endpoint)
         #expect(result.text.contains("《中国思想史》"))
+    }
+
+    @Test("简介首段引用与已核实套数冲突时须拒绝", arguments: [
+        "《福尔摩斯探案全集（全八册）》", "《福尔摩斯探案全集》（全八册）", "《福尔摩斯探案全集》（第一卷）"
+    ])
+    func overviewRejectsConflictingSetCitation(citation: String) {
+        let isbn = "9787559892973"
+        let draft = BookDraft(title: "福尔摩斯探案全集", author: "亚瑟·柯南·道尔", isbn: isbn)
+        let identity = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 450), title: "福尔摩斯探案全集（共九册）",
+            author: draft.author, isbn: isbn, bodyTitle: "示例图书"
+        )
+        let json = replacingRequestedTitleInBody(in: identity, with: citation)
+        #expect(throws: AIIntroductionValidationError.missingBookTitle) {
+            try AIIntroductionContract.validateResponse(json, for: draft, endpoint: AIPlatformPreset.bailian.defaultEndpoint)
+        }
     }
 
     @Test("简介首段可使用核验过的作品名，须区别单卷、续编和不同作品", arguments: [

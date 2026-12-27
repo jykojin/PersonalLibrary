@@ -225,6 +225,26 @@ struct EnrichmentEntryIntegrationTests {
         #expect(feedback.showsConfigurationLink)
     }
 
+    @Test("扫码已补出版日期和封面时直接列出成果，重试只需生成简介")
+    func scanShowsSavableFieldsAfterIntroductionFailure() {
+        let draft = BookDraft(title: "春天存留", author: "沈书枝", isbn: "9787575314237")
+        var filled = draft
+        filled.publishDate = PublicationDateParser.parse("2026-09")
+        let reason = AIIntroductionValidationError.invalidSchema.localizedDescription
+        let explanation = "AI 返回的内容不完整，暂时无法生成简介。"
+        let outcome = EnrichmentOutcome(originalDraft: draft, draft: filled,
+            aiStatus: .validationRejected(reason),
+            aiIssues: [.init(stage: .introduction, reason: reason, recovery: .retryContent, readerExplanation: explanation)])
+        var feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+        feedback.coverStatus = .found
+        #expect(feedback.headline == "已填入出版日期和封面")
+        #expect(feedback.saveNotice?.contains("保存") == true)
+        #expect(feedback.issue == explanation)
+        #expect(feedback.aiStatusDetail?.contains(reason) == true)
+        #expect(feedback.retryMode == .aiIntroductionOnly)
+        #expect(feedback.nextStep == nil)
+    }
+
     @Test("简介正文未通过校验时说明具体原因，并提示重新生成")
     func rejectedIntroductionOffersRegeneration() {
         let draft = BookDraft(title: "中国思想史", author: "葛兆光")
@@ -236,10 +256,43 @@ struct EnrichmentEntryIntegrationTests {
         )
         let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome, mode: .aiIntroductionOnly)
 
-        #expect(feedback.headline == "生成的 AI 简介未通过校验")
+        #expect(feedback.headline == "简介暂未生成")
         #expect(feedback.issue == reason)
-        #expect(feedback.nextStep == "可点「AI 智能补全」重新生成简介。")
+        #expect(feedback.retryMode == .aiIntroductionOnly)
+        #expect(feedback.nextStep == nil)
         #expect(!feedback.showsConfigurationLink)
+    }
+
+    @Test("只补到封面时能看到成果并保存，同时保留简介的具体拒绝原因")
+    func foundCoverSurvivesRejectedIntroduction() {
+        let draft = BookDraft(title: "小动物学历史", author: "李鸣飞")
+        let reason = AIIntroductionValidationError.missingBookTitle.localizedDescription
+        let outcome = EnrichmentOutcome(originalDraft: draft, draft: draft, aiStatus: .validationRejected(reason),
+                                        aiIssues: [.init(stage: .introduction, reason: reason, recovery: .retryContent)])
+        var feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+        feedback.coverStatus = .found
+        #expect(feedback.filledFields == ["封面"])
+        #expect(feedback.headline == "已填入封面")
+        #expect(feedback.saveNotice?.contains("保存") == true)
+        #expect(feedback.issue?.contains(reason) == true)
+    }
+
+    @Test("豆瓣限制访问时说明封面查询未完成，已取得的书目仍可保存")
+    func restrictedCoverKeepsVerifiedFields() {
+        let draft = BookDraft(title: "小动物学历史", author: "李鸣飞")
+        var outcome = EnrichmentOutcome(originalDraft: draft, draft: draft)
+        var feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+        feedback.coverStatus = .unavailable(.sourceRestricted)
+        #expect(feedback.headline == "封面查询未完成")
+        #expect(feedback.coverStatus?.notice?.contains("网站限制") == true)
+        outcome.draft.publisher = "示例出版社"
+        feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+        feedback.coverStatus = .unavailable(.sourceRestricted)
+        #expect(feedback.headline == "部分补全，已填入 1 项")
+        #expect(feedback.filledFields == ["出版社"])
+        #expect(feedback.saveNotice != nil)
+        feedback.coverStatus = .notFound
+        #expect(feedback.coverStatus?.notice?.contains("未取得与这本书匹配的封面") == true)
     }
 
     @Test("书目内容和简介连接同时失败时，保留各阶段原因及连接处理入口")

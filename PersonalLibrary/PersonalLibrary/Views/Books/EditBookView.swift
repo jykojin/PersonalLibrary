@@ -41,8 +41,9 @@ struct EditBookView: View {
     // 封面
     @State private var coverData: Data?
     @State private var coverWasEdited = false
-    @State private var automaticCoverSource: BookCoverSnapshot?
+    @State private var automaticCoverSource: EditBookCoverPreview?
     @State private var coverRevision = 0
+    @State private var coverLookup: (identity: BookDraft.Identity, revision: Int, task: Task<EnrichmentCoverStatus?, Never>)?
     @State private var photoTask: Task<Void, Never>?
     @State private var saveTask: Task<Void, Never>?
     @State private var showCamera = false
@@ -78,7 +79,7 @@ struct EditBookView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        autoFillTask?.cancel()
+                        stopSmartFill()
                         saveTask?.cancel()
                         dismiss()
                     }
@@ -96,14 +97,24 @@ struct EditBookView: View {
                 Button("知道了") { saveError = nil }
             } message: { Text(saveError ?? "") }
             .onBookCoverChange(book) { if !coverWasEdited { coverRevision += 1 } }
-            .task(id: coverRevision) { await loadCover() }
+            .task(id: coverRevision) {
+                let identity = originalValues == nil ? BookDraft(book: book).identity : makeEnrichmentDraft().identity
+                _ = await loadCover(for: identity)
+            }
+            .onChange(of: makeEnrichmentDraft().identity) { _, identity in
+                if let preview = automaticCoverSource, preview.identity != identity {
+                    automaticCoverSource = nil
+                    coverData = nil
+                }
+                if let lookup = coverLookup, lookup.identity != identity { lookup.task.cancel() }
+            }
             .onDisappear {
                 photoTask?.cancel()
                 saveTask?.cancel()
                 if EnrichmentTaskLifecyclePolicy.shouldCancelOnDisappear(
                     isSceneActive: scenePhase == .active
                 ) {
-                    autoFillTask?.cancel()
+                    stopSmartFill()
                 }
             }
             .onAppear {
@@ -417,26 +428,51 @@ struct EditBookView: View {
 
     private func selectCover(_ data: Data?) {
         photoTask?.cancel()
+        coverLookup?.task.cancel()
         coverWasEdited = true
         automaticCoverSource = nil
+        fillResult?.coverStatus = nil
         coverRevision += 1
         coverData = data
     }
 
-    private func loadCover() async {
-        guard !coverWasEdited else { return }
+    private func loadCover(for identity: BookDraft.Identity) async -> EnrichmentCoverStatus? {
+        guard !Task.isCancelled, !coverWasEdited else { return nil }
+        if let lookup = coverLookup, lookup.identity == identity, lookup.revision == coverRevision,
+           !lookup.task.isCancelled { return await lookup.task.value }
+        coverLookup?.task.cancel()
+        let task = Task { await resolveCover(for: identity) }
+        coverLookup = (identity, coverRevision, task)
+        let result = await task.value
+        if coverLookup?.task == task { coverLookup = nil }
+        return result
+    }
+
+    private func resolveCover(for identity: BookDraft.Identity) async -> EnrichmentCoverStatus? {
         let snapshot = await BookCoverSnapshot.read(for: book)
-        guard !Task.isCancelled, !coverWasEdited else { return }
+        guard !Task.isCancelled, !coverWasEdited, makeEnrichmentDraft().identity == identity else { return nil }
+        if let snapshot, !snapshot.isArchived, automaticCoverSource == EditBookCoverPreview(source: snapshot, identity: identity),
+           coverData != nil { return .found }
         automaticCoverSource = nil
-        coverData = snapshot?.displayData
-        guard let snapshot else { return }
-        if coverData != nil {
-            if !snapshot.hasLocalCover { automaticCoverSource = snapshot }
-            return
+        coverData = nil
+        guard let snapshot else { return nil }
+        let preview = EditBookCoverPreview(source: snapshot, identity: identity)
+        let resolved = await preview.resolve(for: book, allowDownload: originalValues?.draft.identity == snapshot.identity)
+        guard !Task.isCancelled, !coverWasEdited, makeEnrichmentDraft().identity == identity else { return nil }
+        switch resolved {
+        case .stored(let data):
+            coverData = data
+            fillResult?.coverStatus = nil
+            return nil
+        case .fetched(let data):
+            automaticCoverSource = preview
+            coverData = data
+            if fillResult?.coverStatus?.notice != nil { fillResult?.coverStatus = .found }
+            return .found
+        case .notFound: return .notFound
+        case .unavailable(let issue): return .unavailable(issue)
+        case nil: return nil
         }
-        guard let data = await snapshot.download(for: book), !Task.isCancelled, !coverWasEdited else { return }
-        automaticCoverSource = snapshot
-        coverData = data
     }
 
     // MARK: - 智能补全
@@ -449,8 +485,13 @@ struct EditBookView: View {
             preview: pendingFacts.flatMap { EnrichmentFactsPreview($0, for: makeEnrichmentDraft(), pageText: totalPages) },
             result: fillResult,
             start: startSmartFill,
-            stop: { autoFillTask?.cancel() }
+            stop: stopSmartFill
         )
+    }
+
+    private func stopSmartFill() {
+        autoFillTask?.cancel()
+        coverLookup?.task.cancel()
     }
 
     private func startSmartFill(mode: EnrichmentMode) {
@@ -470,6 +511,7 @@ struct EditBookView: View {
 
         let original = makeEnrichmentDraft()
         let originalBookType = bookType
+        async let initialCover = mode == .aiIntroductionOnly ? nil : loadCover(for: original.identity)
         var weReadReport: WeReadFormReport?
         if mode == .full, original.hasSameBookIdentity(as: BookDraft(book: book)),
            let wereadId = book.wereadBookId, !wereadId.isEmpty {
@@ -495,6 +537,10 @@ struct EditBookView: View {
                 lookupLocalAuthorDescription: findLocalAuthorDescription(for:)
             )
         }
+        if mode != .aiIntroductionOnly, coverLookup != nil {
+            autoFillMessage = "正在从书目来源查找封面…"
+        }
+        var coverStatus = await initialCover
         let current = makeEnrichmentDraft()
         let withWeRead = current.includingWeReadFormMetadata(weReadReport?.metadata, requestedFor: original)
         guard original.hasSameBookIdentity(as: current),
@@ -502,7 +548,6 @@ struct EditBookView: View {
             fillResult = .identityChanged(current: current, weRead: weReadReport)
             return
         }
-        if Task.isCancelled { appliedOutcome.termination = .cancelled }
         let weReadChanges = EnrichmentOutcome(originalDraft: current, draft: withWeRead).changedFields
         weReadReport?.filledFields = EnrichmentField.allCases.filter(weReadChanges.contains).map(\.displayName)
         if let newISBN = withWeRead.isbn, newISBN != isbn {
@@ -513,9 +558,35 @@ struct EditBookView: View {
             bookType = .audiobook
             weReadReport?.filledFields.append("书籍类型")
         }
+        let enrichedIdentity = appliedOutcome.draft.identity
+        let priorISBN = BookIdentityMatcher.normalizedISBN(current.isbn)
+        let sameEdition = priorISBN != nil && priorISBN == BookIdentityMatcher.normalizedISBN(enrichedIdentity.isbn)
+        let recheckCover = coverStatus != nil && current.identity != enrichedIdentity
+            && (coverStatus == .notFound || !sameEdition)
+        if automaticCoverSource?.identity == current.identity {
+            if recheckCover {
+                automaticCoverSource = nil
+                coverData = nil
+            } else {
+                automaticCoverSource?.identity = enrichedIdentity
+            }
+        }
         applyEnrichedDraft(EnrichmentOutcome(originalDraft: current, draft: appliedOutcome.draft))
+        if recheckCover, !Task.isCancelled {
+            autoFillMessage = "正在按补全后的书目查找封面…"
+            coverStatus = await loadCover(for: enrichedIdentity)
+        }
+        if Task.isCancelled { appliedOutcome.termination = .cancelled }
         enrichmentCommitMarkers.record(appliedOutcome, mode: mode, original: original)
-        fillResult = EnrichmentFormResult(outcome: outcome, applied: appliedOutcome, weRead: weReadReport, mode: mode)
+        var result = EnrichmentFormResult(outcome: outcome, applied: appliedOutcome, weRead: weReadReport, mode: mode)
+        if !Task.isCancelled, !coverWasEdited, makeEnrichmentDraft().identity == appliedOutcome.draft.identity {
+            if coverData == nil {
+                result.coverStatus = coverStatus == .found ? nil : coverStatus
+            } else if automaticCoverSource != nil, coverStatus != nil {
+                result.coverStatus = .found
+            }
+        }
+        fillResult = result
     }
 
     private func makeEnrichmentDraft() -> BookDraft {
@@ -704,16 +775,16 @@ struct EditBookView: View {
     }
 
     static func applyCoverChanges(to book: Book, data: Data?, edited: Bool,
-                                  preview: BookCoverSnapshot?, fresh: BookCoverSnapshot?) {
+                                  preview: EditBookCoverPreview?, fresh: BookCoverSnapshot?) {
         if edited {
             let selected = data.map { CoverImageProcessor.thumbnailData(from: $0) }
             if book.coverImageData != selected { book.coverImageData = selected }
             return
         }
         // 普通的书目信息保存无需修改封面字段，其他 context 仍可独立更新它。
-        guard let preview, preview == fresh, preview.title == book.title, preview.author == book.author,
-              preview.isbn == book.isbn, preview.doubanURL == book.doubanURL,
-              preview.coverImageURL == book.coverImageURL, let data, data != book.coverImageData else { return }
+        guard !book.isArchived, let preview, preview.source == fresh, preview.storedCover == nil,
+              preview.identity == BookDraft(book: book).identity, preview.source.doubanURL == book.doubanURL,
+              preview.source.coverImageURL == book.coverImageURL, let data, data != book.coverImageData else { return }
         book.coverImageData = data
     }
 
@@ -746,6 +817,34 @@ struct EditBookView: View {
     }
 }
 
+struct EditBookCoverPreview: Equatable {
+    let source: BookCoverSnapshot
+    var identity: BookDraft.Identity
+
+    var storedCover: Data? {
+        guard let data = source.data, CoverImageProcessor.isUsableStoredCover(data) else { return nil }
+        return data
+    }
+
+    enum Resolution: Equatable { case stored(Data), fetched(Data), notFound, unavailable(CatalogCoverAccessIssue) }
+
+    @MainActor
+    func resolve(for book: Book, allowDownload: Bool = true, using service: CoverFetchService = .shared) async -> Resolution? {
+        guard !Task.isCancelled else { return nil }
+        if let storedCover { return .stored(storedCover) }
+        guard allowDownload, !source.isArchived else { return nil }
+        if source.data == nil, identity == source.identity, let cached = source.displayData {
+            return .fetched(cached)
+        }
+        switch await source.lookupCover(for: book, matching: identity, using: service) {
+        case .found(let data): return .fetched(data)
+        case .noVerifiedCover: return .notFound
+        case .unavailable(let issue): return .unavailable(issue)
+        case .cancelled: return nil
+        }
+    }
+}
+
 
 /// 编辑页打开时和保存时的用户可编辑值，关系仅以标识跨 context 传递。
 struct EditBookValues {
@@ -759,7 +858,7 @@ struct EditBookValues {
     @MainActor
     func save(changedFrom original: Self, id: PersistentIdentifier, in viewContext: ModelContext,
               markers: EnrichmentManualCommitMarkers = .init(), coverData: Data? = nil,
-              coverWasEdited: Bool = false, coverSource: BookCoverSnapshot? = nil) throws {
+              coverWasEdited: Bool = false, coverSource: EditBookCoverPreview? = nil) throws {
         let context = ModelContext(viewContext.container)
         context.autosaveEnabled = false
         var request = FetchDescriptor<Book>(predicate: #Predicate { $0.persistentModelID == id })
@@ -1141,6 +1240,25 @@ enum CoverImageBytes {
 
 // MARK: - WKWebView 封装（长按图片 → 选做封面）
 
+extension WKWebView {
+    /// 在搜索结果页命中用户长按的图片，或带图片的链接、按钮。
+    func coverImageSource(at point: CGPoint) async throws -> String? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let script = """
+        const el = document.elementFromPoint(x * window.innerWidth, y * window.innerHeight);
+        if (!el) return '';
+        const link = el.closest('a[href], button, [role="link"]');
+        const img = el.closest('img') || link?.querySelector('img');
+        return img?.currentSrc || img?.src || el.dataset?.src || '';
+        """
+        let result = try await callAsyncJavaScript(
+            script, arguments: ["x": point.x / bounds.width, "y": point.y / bounds.height], contentWorld: .page
+        )
+        guard let source = result as? String, !source.isEmpty else { return nil }
+        return source
+    }
+}
+
 private struct CoverBrowser: UIViewRepresentable {
     let url: URL
     let onPick: (Data) -> Void
@@ -1195,31 +1313,10 @@ private struct CoverBrowser: UIViewRepresentable {
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
             guard gesture.state == .began, let webView else { return }
-            // 布局未完成时 bounds 为 0，避免除零（→ JS Infinity → elementFromPoint 失效）
-            guard webView.bounds.width > 0, webView.bounds.height > 0 else { return }
-            let pt = gesture.location(in: webView)
-            // 屏幕坐标 → 视口坐标（考虑缩放与滚动），再用 elementFromPoint 取 img src
-            let js = """
-            (function() {
-              var sx = window.innerWidth / \(Int(webView.bounds.width));
-              var sy = window.innerHeight / \(Int(webView.bounds.height));
-              var x = \(Int(pt.x)) * sx, y = \(Int(pt.y)) * sy;
-              var el = document.elementFromPoint(x, y);
-              if (!el) return '';
-              if (el.tagName === 'IMG') return el.currentSrc || el.src || '';
-              // 命中祖先 img（图片被包在链接里时）
-              var img = el.closest && el.closest('img');
-              // 命中容器内的子 img（点到链接的 padding 区域时）
-              if (!img && el.querySelector) img = el.querySelector('img');
-              if (img) return img.currentSrc || img.src || '';
-              if (el.dataset && el.dataset.src) return el.dataset.src;
-              return '';
-            })();
-            """
-            webView.evaluateJavaScript(js) { [weak self] result, _ in
-                guard let self, let src = result as? String, !src.isEmpty else { return }
-                // evaluateJavaScript 回调线程不保证主线程，present UIAlertController 必须切主线程
-                DispatchQueue.main.async { self.confirmSelection(src: src, at: pt) }
+            let point = gesture.location(in: webView)
+            Task { @MainActor [weak self] in
+                guard let src = try? await webView.coverImageSource(at: point) else { return }
+                self?.confirmSelection(src: src, at: point)
             }
         }
 

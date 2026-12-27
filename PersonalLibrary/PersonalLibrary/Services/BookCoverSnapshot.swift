@@ -10,6 +10,7 @@ struct BookCoverSnapshot: Hashable, Sendable {
     let doubanURL: String?
     let coverImageURL: String?
     let data: Data?
+    let isArchived: Bool
 
     init(_ book: Book) {
         id = book.persistentModelID
@@ -19,6 +20,7 @@ struct BookCoverSnapshot: Hashable, Sendable {
         doubanURL = book.doubanURL
         coverImageURL = book.coverImageURL
         data = book.coverImageData
+        isArchived = book.isArchived
     }
 
     @MainActor
@@ -40,6 +42,10 @@ struct BookCoverSnapshot: Hashable, Sendable {
         data.map { !CoverImageProcessor.isUnreadableSmallCover($0) } ?? false
     }
 
+    var identity: BookDraft.Identity {
+        BookDraft.Identity(title: title, author: author, isbn: isbn ?? "")
+    }
+
     var image: UIImage? {
         if let cached = CoverImageCache.shared.image(for: id, version: self) { return cached }
         guard hasLocalCover, let data else { return nil }
@@ -54,10 +60,22 @@ struct BookCoverSnapshot: Hashable, Sendable {
     func cache(_ image: UIImage) { CoverImageCache.shared.set(image, for: id, version: self) }
 
     @MainActor
-    func download(for book: Book, using service: CoverFetchService = .shared) async -> Data? {
-        guard !Task.isCancelled, let result = await service.fetchCoverThrottled(
-            coverImageURL: coverImageURL, isbn: isbn, doubanURL: doubanURL, title: title, author: author
-        ), await Self.read(for: book) == self, !Task.isCancelled else { return nil }
+    func download(for book: Book, matching requested: BookDraft.Identity? = nil,
+                  using service: CoverFetchService = .shared) async -> Data? {
+        await lookupCover(for: book, matching: requested, using: service).imageData
+    }
+
+    @MainActor
+    func lookupCover(for book: Book, matching requested: BookDraft.Identity? = nil,
+                     using service: CoverFetchService = .shared) async -> CatalogCoverLookupResult {
+        guard !Task.isCancelled else { return .cancelled }
+        let target = requested ?? identity
+        let useStoredLinks = target == identity
+        let result = await service.lookupCover(
+            coverImageURL: useStoredLinks ? coverImageURL : nil, isbn: target.isbn,
+            doubanURL: useStoredLinks ? doubanURL : nil, title: target.title, author: target.author
+        )
+        guard !Task.isCancelled, await Self.read(for: book) == self, !Task.isCancelled else { return .cancelled }
         return result
     }
 }

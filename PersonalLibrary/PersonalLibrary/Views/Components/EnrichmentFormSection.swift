@@ -1,5 +1,23 @@
 import SwiftUI
 
+enum EnrichmentCoverStatus: Equatable {
+    case found, notFound
+    case unavailable(CatalogCoverAccessIssue)
+
+    var notice: String? {
+        switch self {
+        case .found: return nil
+        case .notFound: return "未取得与这本书匹配的封面，可在「封面」处手动选择。"
+        case .unavailable(.blockedAddress):
+            return "封面来源的网络地址未通过安全检查。请检查 VPN 或代理的 DNS 设置，或换个网络后重试。"
+        case .unavailable(.sourceRestricted):
+            return "书目网站限制了本次封面请求。可稍后重试，或在「封面」处手动选择。"
+        case .unavailable(.network):
+            return "暂时无法从书目网站下载封面。请检查网络连接后重试，或在「封面」处手动选择。"
+        }
+    }
+}
+
 struct WeReadFormReport {
     var detail = "未连接，已跳过"
     var filledFields: [String] = []
@@ -10,15 +28,18 @@ struct WeReadFormReport {
 
 struct EnrichmentFormResult {
     let outcome: EnrichmentOutcome
-    let filledFields: [String]
+    private let metadataFields: [String]
+    var filledFields: [String] { metadataFields + (coverStatus == .found ? ["封面"] : []) }
     struct SourceLink: Hashable {
         let field: EnrichmentField
         let url: URL
     }
     let sourceLinks: [SourceLink]
-    let fieldsWithSources: [String]
+    private let metadataWithSources: [String]
+    var fieldsWithSources: [String] { metadataWithSources + (coverStatus == .found ? ["封面（书目网站）"] : []) }
     let preservedFields: [String]
     let weRead: WeReadFormReport?
+    var coverStatus: EnrichmentCoverStatus?
     private let completedScopeNotice: String?
     private var identityDidChange = false
 
@@ -54,8 +75,8 @@ struct EnrichmentFormResult {
         let skipped = outcome.changedFields.subtracting(appliedFields)
         let weReadFields = weRead?.filledFields ?? []
         let otherFields = fields.filter { appliedFields.contains($0) && !weReadFields.contains($0.displayName) }
-        filledFields = weReadFields + otherFields.map(\.displayName)
-        fieldsWithSources = weReadFields.map { "\($0)（微信读书）" } + otherFields.map { field in
+        metadataFields = weReadFields + otherFields.map(\.displayName)
+        metadataWithSources = weReadFields.map { "\($0)（微信读书）" } + otherFields.map { field in
             let source = applied.fieldSources[field]
                 ?? (applied.evidence[field]?.isEmpty == false ? "AI 联网检索" : nil)
             return source.map { "\(field.displayName)（\($0)）" } ?? field.displayName
@@ -73,24 +94,41 @@ struct EnrichmentFormResult {
         preservedFields = fields.filter(skipped.contains).map(\.displayName)
     }
 
+    var retryMode: EnrichmentMode? {
+        guard !isCancelled, !identityDidChange, rejectedContentStage == .introduction,
+              outcome.draft.missingFields.contains(.aiIntroduction) else { return nil }
+        return .aiIntroductionOnly
+    }
+
+    var headlineListsFields: Bool {
+        retryMode != nil && (1...2).contains(filledFields.count)
+    }
+
     var headline: String {
         if identityDidChange { return "书名、作者或 ISBN 已更改。上次查到的书目资料已忽略，请按当前信息重新补全。" }
         if isCancelled { return "补全已停止" }
         if !filledFields.isEmpty {
-            if issue != nil || !outcome.rejections.isEmpty {
+            if headlineListsFields { return "已填入" + filledFields.joined(separator: "和") }
+            if issue != nil || !outcome.rejections.isEmpty || coverStatus?.notice != nil {
                 return "部分补全，已填入 \(filledFields.count) 项"
             }
             return "已填入 \(filledFields.count) 项书目信息"
         }
         if !preservedFields.isEmpty { return "已保留表单中的修改" }
         if weRead?.savedReadingFields.isEmpty == false { return "微信读书已更新阅读信息" }
+        if coverStatus == .notFound, outcome.originalDraft.missingFields.isEmpty {
+            return "书目信息已齐全，封面暂缺"
+        }
+        if case .unavailable = coverStatus, issue == nil, outcome.rejections.isEmpty {
+            return "封面查询未完成"
+        }
         if let completedScopeNotice { return completedScopeNotice }
         if outcome.originalDraft.missingFields.isEmpty { return "书目信息已完整，无需补全" }
         if let stage = rejectedContentStage {
             switch stage {
             case .facts: return "AI 返回的书目资料未通过校验"
             case .publication: return "AI 返回的出版资料未通过校验"
-            case .introduction: return "生成的 AI 简介未通过校验"
+            case .introduction: return "简介暂未生成"
             }
         }
         if issue != nil || !outcome.rejections.isEmpty { return "本次未填入新资料" }
@@ -104,9 +142,10 @@ struct EnrichmentFormResult {
         guard !isCancelled else { return nil }
         if !outcome.aiIssues.isEmpty {
             if filledFields.isEmpty, rejectedContentStage != nil {
-                return outcome.aiIssues.map(\.reason).joined(separator: "\n")
+                return outcome.aiIssues.map { $0.readerExplanation ?? $0.reason }.joined(separator: "\n")
             }
             return outcome.aiIssues.map { issue in
+                if let explanation = issue.readerExplanation { return explanation }
                 switch issue.stage {
                 case .facts: return "有书目资料未能核实。\(issue.reason)"
                 case .publication: return "出版资料未能补齐。\(issue.reason)"
@@ -155,7 +194,7 @@ struct EnrichmentFormResult {
             switch rejectedContentStage {
             case .facts: return "可点「AI 智能补全」重新查询书目资料。"
             case .publication: return "可点「AI 智能补全」重新查询出版资料。"
-            case .introduction: return "可点「AI 智能补全」重新生成简介。"
+            case .introduction: return nil
             case nil: return "可点「AI 智能补全」重试未完成的步骤。"
             }
         }
@@ -180,6 +219,9 @@ struct EnrichmentFormResult {
     }
 
     var aiStatusDetail: String? {
+        let details = outcome.aiIssues.filter { $0.readerExplanation != nil }
+            .map { "\($0.stage.rawValue) · \($0.reason)" }
+        if !details.isEmpty { return details.joined(separator: "\n") }
         guard outcome.aiIssues.isEmpty else { return nil }
         switch outcome.aiStatus {
         case .found, .noNewFields, .notFound, .cancelled:
@@ -311,9 +353,9 @@ struct EnrichmentFormSection: View {
             if !canStart {
                 Text("先填写书名或 ISBN，即可查找缺失资料。")
             } else if isAIAvailable {
-                Text("「智能补全书籍信息」先查书目网站，再用 AI 查缺项。「仅补书目」可先录入资料，简介可稍后单独生成。\(Self.aiUsageNotice)")
+                Text("「智能补全书籍信息」先查书目网站，再用 AI 核实缺项。补书目时会一并查找封面。「仅生成简介」可单独使用。\(Self.aiUsageNotice)")
             } else {
-                Text("智能补全可查询书目网站。如需 AI 联网查资料和生成简介，请先配置支持联网检索的模型。")
+                Text("智能补全会从书目网站查找资料和缺失的封面。如需生成简介，请先配置支持联网检索的模型。")
             }
         }
     }
@@ -323,8 +365,11 @@ struct EnrichmentFormSection: View {
         let outcome = result.outcome
         VStack(alignment: .leading, spacing: 8) {
             Text(result.headline).font(.headline)
-            if !result.fieldsWithSources.isEmpty {
+            if !result.headlineListsFields && !result.fieldsWithSources.isEmpty {
                 Text(result.fieldsWithSources.joined(separator: "、"))
+            }
+            if let notice = result.coverStatus?.notice {
+                Text(notice)
             }
             if !result.preservedFields.isEmpty {
                 Text("已保留表单中的\(result.preservedFields.joined(separator: "、"))。")
@@ -343,15 +388,20 @@ struct EnrichmentFormSection: View {
         }
         .font(.subheadline)
         .padding(.vertical, 4)
+        if let retryMode = result.retryMode, isAIAvailable {
+            Button("仅重试简介") { start(retryMode) }
+                .disabled(!canStart)
+        }
         if result.showsConfigurationLink && isAIAvailable {
             NavigationLink("查看 AI 配置") { AISettingsView() }
         }
         let attemptedSources = outcome.sourceReports.filter { $0.status != .notAttempted }
         let rejections = result.additionalRejections
         let comparisons = result.identityComparisonDetails
-        if result.weRead != nil || !attemptedSources.isEmpty || result.aiStatusDetail != nil
+        if result.weRead != nil || result.headlineListsFields || !attemptedSources.isEmpty || result.aiStatusDetail != nil
             || !comparisons.isEmpty || !rejections.isEmpty || !result.sourceLinks.isEmpty || outcome.tokenUsage.total != nil {
             DisclosureGroup(rejections.isEmpty ? "查询详情" : "查询详情及未采用原因（\(rejections.count) 项）") {
+                if result.headlineListsFields { Text(result.fieldsWithSources.joined(separator: "、")) }
                 if let weRead = result.weRead { Text("微信读书：\(weRead.detail)") }
                 ForEach(attemptedSources, id: \.source) { report in
                     Text("\(report.source.rawValue)：\(report.status.displayText)")

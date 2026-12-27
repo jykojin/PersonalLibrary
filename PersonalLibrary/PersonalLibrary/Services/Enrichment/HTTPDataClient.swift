@@ -748,3 +748,79 @@ final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
         ].contains(urlError.code)
     }
 }
+
+struct CatalogPublicDNSResolver: AIHostAddressResolving {
+    private let transport: any AIPinnedHTTPTransport
+
+    init(transport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport()) {
+        self.transport = transport
+    }
+
+    func resolve(_ host: String) async throws -> [String] {
+        try Task.checkCancellation()
+        guard let name = Self.dnsName(host) else { throw AIEndpointPolicyError.dnsResolutionFailed }
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = "dns.alidns.com"
+        parts.path = "/resolve"
+        parts.queryItems = [URLQueryItem(name: "name", value: name), URLQueryItem(name: "type", value: "A")]
+        guard let url = parts.url else { throw AIEndpointPolicyError.dnsResolutionFailed }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+        // The IP is the resolver's published bootstrap. TLS authenticates its hostname.
+        let limit = 16_384
+        let (data, response) = try await transport.data(for: request, connectingTo: "223.5.5.5",
+            serverName: "dns.alidns.com", port: 443, maximumResponseBytes: limit)
+        try Task.checkCancellation()
+        guard response.statusCode == 200, response.url == url, data.count <= limit,
+              let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              reply.status == 0, reply.truncated != true, reply.question.type == 1,
+              Self.dnsName(reply.question.name) == name else { throw AIEndpointPolicyError.dnsResolutionFailed }
+
+        let answersByOwner = Dictionary(grouping: reply.answers) { Self.dnsName($0.name) }
+        var owner = name
+        var visited = Set<String>()
+        // Follow at most eight CNAMEs within this response. Ignore unrelated answer owners.
+        for _ in 0...8 {
+            guard visited.insert(owner).inserted else { break }
+            let records = answersByOwner[owner] ?? []
+            let aliases = records.filter { $0.type == 5 }
+            let addresses = records.filter { $0.type == 1 }.map(\.data)
+            if aliases.isEmpty {
+                guard !addresses.isEmpty, addresses.allSatisfy({ IPv4Address($0) != nil }) else { break }
+                try AIEndpointPolicy.validateResolvedAddresses(addresses, for: name, purpose: .publicCover)
+                return Set(addresses).sorted()
+            }
+            guard aliases.count == 1, addresses.isEmpty, let next = Self.dnsName(aliases[0].data) else { break }
+            owner = next
+        }
+        throw AIEndpointPolicyError.dnsResolutionFailed
+    }
+
+    private static func dnsName(_ value: String) -> String? {
+        let name = (value.hasSuffix(".") ? String(value.dropLast()) : value).lowercased()
+        let pattern = #"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z"#
+        guard name.utf8.count <= 253, name.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        return name
+    }
+
+    private struct Reply: Decodable {
+        struct Question: Decodable {
+            let name: String
+            let type: Int
+        }
+        struct Record: Decodable {
+            let name: String
+            let type: Int
+            let data: String
+        }
+        let status: Int
+        let truncated: Bool?
+        let question: Question
+        let answers: [Record]
+
+        enum CodingKeys: String, CodingKey {
+            case status = "Status", truncated = "TC", question = "Question", answers = "Answer"
+        }
+    }
+}

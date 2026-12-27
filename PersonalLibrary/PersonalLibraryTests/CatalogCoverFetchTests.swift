@@ -306,13 +306,129 @@ struct CatalogCoverFetchTests {
         #expect(result.notes == "只修改笔记")
     }
 
-    private func makeCover(width: CGFloat = 32) -> Data {
+    enum EditCoverChange: CaseIterable { case none, archive, replacement }
+
+    @Test("编辑页取得的目录封面只随尚在书库且仍缺封面的书保存", arguments: EditCoverChange.allCases)
+    func saveEnrichedCover(change: EditCoverChange) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try StorageManager.openDiskContainer(at: root.appendingPathComponent("PersonalLibrary.store"), cloud: .none)
+        let url = "https://img1.doubanio.com/history.jpg"
+        let book = Book(title: "小动物学历史", author: "李鸣飞", isbn: "9787577806365", coverImageURL: url)
+        library.mainContext.insert(book)
+        try library.mainContext.save()
+        let original = EditBookValues(draft: BookDraft(book: book), doubanURL: nil, bookType: .paper,
+                                      status: .idle, shelfID: nil, tagNames: [])
+        let source = try #require(await BookCoverSnapshot.read(for: book))
+        let expected = makeCover(width: 58)
+        let server = CatalogFixtureServer([url: .body(expected)])
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: server)
+        let image = try #require(await source.download(for: book, using: service))
+        let replacement = makeCover(width: 45)
+        if change != .none {
+            let writer = ModelContext(library)
+            let stored = try #require(writer.fetch(FetchDescriptor<Book>()).first)
+            if change == .archive { stored.isArchived = true }
+            if change == .replacement { stored.coverImageData = replacement }
+            try writer.save()
+        }
+        try original.save(changedFrom: original, id: book.persistentModelID, in: library.mainContext,
+                          coverData: image, coverSource: EditBookCoverPreview(source: source, identity: original.draft.identity))
+        let saved = try #require(ModelContext(library).fetch(FetchDescriptor<Book>()).first)
+        switch change {
+        case .none: #expect(saved.coverImageData == expected)
+        case .archive: #expect(saved.coverImageData == nil)
+        case .replacement: #expect(saved.coverImageData == replacement)
+        }
+    }
+
+    @Test("按编辑后的书名作者查封面，保存时不会沿用旧书的直链")
+    func enrichCorrectedBookCover() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try StorageManager.openDiskContainer(at: root.appendingPathComponent("PersonalLibrary.store"), cloud: .none)
+        let oldURL = "https://img1.doubanio.com/old.jpg"
+        let book = Book(title: "原书", author: "原作者", coverImageURL: oldURL)
+        library.mainContext.insert(book)
+        try library.mainContext.save()
+        let original = EditBookValues(draft: BookDraft(book: book), doubanURL: nil, bookType: .paper,
+                                      status: .idle, shelfID: nil, tagNames: [])
+        var edited = original
+        edited.draft.title = "Atlas"
+        edited.draft.author = "Chen"
+        let source = try #require(await BookCoverSnapshot.read(for: book))
+        let newURL = "https://img2.doubanio.com/atlas.jpg"
+        let expected = makeCover(width: 61)
+        let json = #"[{"type":"b","title":"Atlas","author_name":"Chen","pic":"https://img2.doubanio.com/atlas.jpg"}]"#
+        let server = CatalogFixtureServer([oldURL: .body(makeCover(width: 32)), newURL: .body(expected),
+            "https://book.douban.com/j/subject_suggest?q=Atlas": .body(Data(json.utf8))])
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: server)
+        let image = try #require(await source.download(for: book, matching: edited.draft.identity, using: service))
+        try edited.save(changedFrom: original, id: book.persistentModelID, in: library.mainContext,
+                        coverData: image, coverSource: EditBookCoverPreview(source: source, identity: edited.draft.identity))
+        let saved = try #require(ModelContext(library).fetch(FetchDescriptor<Book>()).first)
+        #expect(saved.coverImageData == expected)
+        #expect(await !server.visits.map(\.url).contains(oldURL))
+    }
+
+    enum StoredEditCover: CaseIterable { case html, pixel, photo }
+
+    @Test("编辑现有书时，目录网络请求失败不能报告为未匹配到封面")
+    func sourceOutageWhileEditing() async throws {
+        let book = Book(title: "小动物学历史", author: "李鸣飞", isbn: "9787577806365")
+        let snapshot = try #require(await BookCoverSnapshot.read(for: book))
+        let unreachable = CatalogFixtureServer([:])
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: unreachable, waitForDouban: {})
+        let preview = EditBookCoverPreview(source: snapshot, identity: snapshot.identity)
+        let result = await preview.resolve(for: book, using: service)
+        #expect(result == .unavailable(.network))
+        #expect(book.coverImageData == nil)
+    }
+
+    @Test("编辑补全可修复旧库中的网页和占位像素，并保留有效照片", arguments: StoredEditCover.allCases)
+    func repairStoredEditCover(stored: StoredEditCover) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try StorageManager.openDiskContainer(at: root.appendingPathComponent("PersonalLibrary.store"), cloud: .none)
+        let url = "https://img1.doubanio.com/corrected.jpg"
+        let book = Book(title: "小动物学历史", author: "李鸣飞", isbn: "9787577806365", coverImageURL: url)
+        let previous: Data
+        switch stored {
+        case .html: previous = Data(("<html>" + String(repeating: "blocked ", count: 350) + "</html>").utf8)
+        case .pixel: previous = makeCover(width: 1, height: 1)
+        case .photo: previous = makeCover(width: 52)
+        }
+        book.coverImageData = previous
+        library.mainContext.insert(book)
+        try library.mainContext.save()
+        let original = EditBookValues(draft: BookDraft(book: book), doubanURL: nil, bookType: .paper,
+                                      status: .idle, shelfID: nil, tagNames: [])
+        let source = try #require(await BookCoverSnapshot.read(for: book))
+        let expected = makeCover(width: 64)
+        let server = CatalogFixtureServer([url: .body(expected)])
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: server)
+        let preview = EditBookCoverPreview(source: source, identity: original.draft.identity)
+        switch await preview.resolve(for: book, using: service) {
+        case .stored(let existing):
+            #expect(stored == .photo && existing == previous)
+        case .fetched(let fetched):
+            try original.save(changedFrom: original, id: book.persistentModelID, in: library.mainContext,
+                              coverData: fetched, coverSource: preview)
+        case .notFound, .unavailable, nil:
+            Issue.record("编辑补全应返回已有照片或目录中的正确信息")
+        }
+        let saved = try #require(ModelContext(library).fetch(FetchDescriptor<Book>()).first)
+        #expect(saved.coverImageData == (stored == .photo ? previous : expected))
+        #expect(await server.visits.count == (stored == .photo ? 0 : 1))
+    }
+
+    private func makeCover(width: CGFloat = 32, height: CGFloat = 48) -> Data {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: 48), format: format)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
         return renderer.pngData { context in
             context.cgContext.setFillColor(UIColor.blue.cgColor)
-            context.cgContext.fill(CGRect(x: 0, y: 0, width: width, height: 48))
+            context.cgContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
         }
     }
 }

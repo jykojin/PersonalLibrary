@@ -31,9 +31,13 @@ struct DoubanBookPage: Equatable, Sendable {
             isbn: labeledText("ISBN", in: info),
             bookDescription: DoubanDescriptionFetcher.extractBookDescription(from: html),
             authorDescription: DoubanDescriptionFetcher.extractAuthorDescription(from: html),
-            coverImageURL: capture(#"property="og:image"\s+content="([^"]+)""#, in: html)
-                ?? capture(#"content="([^"]+)"\s+property="og:image""#, in: html)
+            coverImageURL: coverImage(in: html)
         )
+    }
+
+    static func coverImage(in html: String) -> String? {
+        capture(#"property="og:image"\s+content="([^"]+)""#, in: html)
+            ?? capture(#"content="([^"]+)"\s+property="og:image""#, in: html)
     }
 
     private static func names(after label: String, in info: String) -> String? {

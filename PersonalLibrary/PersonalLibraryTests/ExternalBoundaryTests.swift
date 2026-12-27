@@ -279,3 +279,80 @@ extension ExternalBoundaryTests {
         #expect(fixture.stored.withLock { $0 } == nil)
     }
 }
+
+@Suite("书目公共 DNS")
+struct CatalogPublicDNSTests {
+    @Test("向固定服务仅查询域名，即使 CNAME 和 A 记录乱序也能确认归属")
+    func resolvesPublicAddressForRequestedName() async throws {
+        let records = """
+        [{"name":"edge.example.","type":1,"data":"8.8.8.8"},
+         {"name":"other.example.","type":1,"data":"1.1.1.1"},
+         {"name":"mid.example.","type":5,"data":"edge.example."},
+         {"name":"BOOK.DOUBAN.COM.","type":5,"data":"mid.example."}]
+        """
+        let transport = PublicDNSFixture(records: records)
+        let addresses = try await CatalogPublicDNSResolver(transport: transport).resolve("book.douban.com")
+        #expect(addresses == ["8.8.8.8"])
+    }
+
+    @Test("书目 DNS 拒绝错题、重定向、错误状态、截断或超量的答复")
+    func rejectsInvalidReply() async {
+        let replies = [
+            PublicDNSFixture(question: #"{"name":"other.example.","type":1}"#),
+            PublicDNSFixture(question: #"{"name":"book.douban.com.","type":28}"#),
+            PublicDNSFixture(status: 3),
+            PublicDNSFixture(httpStatus: 302),
+            PublicDNSFixture(truncated: true),
+            PublicDNSFixture(records: "[]" + String(repeating: " ", count: 16_384))
+        ]
+        for reply in replies {
+            await #expect(throws: AIEndpointPolicyError.dnsResolutionFailed) {
+                try await CatalogPublicDNSResolver(transport: reply).resolve("book.douban.com")
+            }
+        }
+    }
+
+    @Test("A 答复不得混入保留地址、仅提供别的域名、形成循环或超过八跳")
+    func rejectsUnusableAddressChains() async {
+        let aliases = (0..<9).map { index in
+            let owner = index == 0 ? "book.douban.com" : "node\(index).example"
+            return #"{"name":"\#(owner)","type":5,"data":"node\#(index + 1).example"}"#
+        }
+        let tooDeep = "[" + (aliases + [#"{"name":"node9.example","type":1,"data":"8.8.8.8"}"#]).joined(separator: ",") + "]"
+        let answers = [
+            #"[{"name":"book.douban.com","type":1,"data":"8.8.8.8"},{"name":"book.douban.com","type":1,"data":"127.0.0.1"}]"#,
+            #"[{"name":"book.douban.com","type":1,"data":"not-an-address"}]"#,
+            #"[{"name":"unrelated.example","type":1,"data":"8.8.8.8"}]"#,
+            #"[{"name":"book.douban.com","type":5,"data":"BOOK.DOUBAN.COM."}]"#,
+            tooDeep
+        ]
+        for answer in answers {
+            await #expect(throws: AIEndpointPolicyError.self) {
+                try await CatalogPublicDNSResolver(transport: PublicDNSFixture(records: answer)).resolve("book.douban.com")
+            }
+        }
+    }
+}
+
+private struct PublicDNSFixture: AIPinnedHTTPTransport {
+    var records = #"[{"name":"book.douban.com","type":1,"data":"8.8.8.8"}]"#
+    var question = #"{"name":"book.douban.com.","type":1}"#
+    var status = 0
+    var httpStatus = 200
+    var truncated = false
+
+    func data(for request: URLRequest, connectingTo address: String, serverName: String, port: UInt16,
+              maximumResponseBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        #expect(address == "223.5.5.5")
+        #expect(serverName == "dns.alidns.com" && port == 443)
+        let url = try #require(request.url)
+        #expect(url.absoluteString == "https://dns.alidns.com/resolve?name=book.douban.com&type=A")
+        #expect(request.httpMethod == "GET" && request.httpBody == nil)
+        #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(maximumResponseBytes > 0 && maximumResponseBytes <= 16_384)
+        let body = #"{"Status":\#(status),"TC":\#(truncated),"Question":\#(question),"Answer":\#(records)}"#
+        let headers = httpStatus == 302 ? ["Location": "https://other.example/"] : nil
+        return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: httpStatus, httpVersion: nil, headerFields: headers)!)
+    }
+}

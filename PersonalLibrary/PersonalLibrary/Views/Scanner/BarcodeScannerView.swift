@@ -26,8 +26,9 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
         }
 
         func didFindBarcode(_ code: String) {
-            parent.onScan(code)
+            guard parent.isPresented else { return }
             parent.isPresented = false
+            parent.onScan(code)
         }
 
         func didFailWithError(_ error: Error) {

@@ -3,6 +3,7 @@ import Testing
 import SwiftData
 import SwiftUI
 import UIKit
+import WebKit
 @testable import PersonalLibrary
 
 @Suite("详情页备注持久化")
@@ -2325,47 +2326,22 @@ struct ExternalAPIContractTests {
 
     // MARK: - Bing 图片搜索
 
-    @Test("Bing图片搜索返回可解析的HTML")
+    @Test("Bing 图片搜索入口可打开对应书名和作者的网页")
     func bingImageSearch() async throws {
-        let query = "三体 封面"
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
-        let url = URL(string: "https://www.bing.com/images/search?q=\(encoded)&form=HDRSC2&first=1")!
-
+        let query = "三体 刘慈欣"
+        let url = CoverSearchURL.make(engine: .bing, query: query)
         var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 30
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try #require(response as? HTTPURLResponse)
+        let pageURL = try #require(http.url)
+        let page = try #require(URLComponents(url: pageURL, resolvingAgainstBaseURL: false))
 
-        // 网络超时时跳过（外部服务不稳定）
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: request)
-        } catch {
-            return  // 网络不可达或超时，跳过
-        }
-        let httpResponse = response as! HTTPURLResponse
-
-        #expect(httpResponse.statusCode == 200)
-
-        let html = String(data: data, encoding: .utf8) ?? ""
-        #expect(!html.isEmpty)
-
-        // 验证 Bing 返回的 HTML 包含 murl（原图URL）字段
-        let hasMurl = html.contains("murl&quot;:&quot;http")
-        #expect(hasMurl, "Bing HTML 应包含 murl 字段（原图URL）")
-
-        // 验证能提取出至少一个图片 URL
-        let pattern = #"murl&quot;:&quot;(https?://[^&]+?)&quot;"#
-        let regex = try NSRegularExpression(pattern: pattern)
-        let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
-        #expect(matches.count > 0, "应能提取至少1个图片URL")
-
-        // 验证提取的 URL 是合法图片 URL
-        if let firstMatch = matches.first,
-           let range = Range(firstMatch.range(at: 1), in: html) {
-            let imageURL = String(html[range])
-            #expect(imageURL.hasPrefix("http"), "提取的URL应以http开头")
-        }
+        #expect(http.statusCode == 200)
+        #expect(http.mimeType == "text/html")
+        #expect(!data.isEmpty)
+        #expect(page.path == "/images/search")
+        #expect(page.queryItems?.first(where: { $0.name == "q" })?.value == query)
     }
 
     // MARK: - 百度图片搜索
@@ -4309,6 +4285,31 @@ struct CoverSearchURLTests {
         let s = url.absoluteString
         #expect(s.hasPrefix("https://www.bing.com/images/search?q="))
         #expect(!s.contains(" "))
+    }
+
+    @Test("长按搜索结果选择当前图片，长按页面空白不会选中站点图标")
+    @MainActor func picksOnlyThePressedSearchImage() async throws {
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        // 两张不同的内联图片用于区分站点图标与用户选中的封面。
+        let logo = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+        let cover = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8EIAAAAASUVORK5CYII="
+        let markup = """
+        <head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+        <body style="margin:0;min-height:100vh">
+            <img src="\(logo)" style="position:fixed;top:0;left:0;width:20vw;height:20vh">
+            <a href="#result" style="position:fixed;top:0;left:40vw;width:40vw;height:30vh">
+                <img src="\(cover)" style="width:30vw;height:20vh">
+            </a>
+        </body>
+        """
+        _ = try await webView.callAsyncJavaScript("document.documentElement.innerHTML = markup",
+                                                  arguments: ["markup": markup], contentWorld: .page)
+        let selected = try await webView.coverImageSource(at: CGPoint(x: 160, y: 48))
+        #expect(selected == cover)
+        let linkPadding = try await webView.coverImageSource(at: CGPoint(x: 246, y: 120))
+        #expect(linkPadding == cover)
+        let background = try await webView.coverImageSource(at: CGPoint(x: 288, y: 432))
+        #expect(background == nil)
     }
 
     @Test("空关键词也能产生合法 https URL，不崩溃")

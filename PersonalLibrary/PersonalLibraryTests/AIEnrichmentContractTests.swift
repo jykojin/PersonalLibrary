@@ -228,6 +228,29 @@ struct AIEnrichmentContractTests {
         }
     }
 
+    @Test("文库本和套装说明仍须与当前 ISBN、作者、作品和分卷一致", arguments: [
+        ("福尔摩斯探案全集", "未知作者", "9787559892973", "文库本福尔摩斯探案全集"),
+        ("福尔摩斯探案全集", "另一个作者", "9787559892973", "文库本福尔摩斯探案全集"),
+        ("福尔摩斯探案全集", "亚瑟·柯南·道尔", "", "文库本福尔摩斯探案全集"),
+        ("福尔摩斯探案全集", "亚瑟·柯南·道尔", "9787559860774", "文库本福尔摩斯探案全集"),
+        ("福尔摩斯探案全集", "亚瑟·柯南·道尔", "9787559892973", "文库本福尔摩斯探案选集（全九种）"),
+        ("福尔摩斯探案全集", "亚瑟·柯南·道尔", "9787559892973", "文库本福尔摩斯探案全集（第一册）"),
+        ("福尔摩斯探案全集（第九册）", "亚瑟·柯南·道尔", "9787559892973", "文库本福尔摩斯探案全集（全九种）"),
+        ("福尔摩斯探案全集（共八册）", "亚瑟·柯南·道尔", "9787559892973", "福尔摩斯探案全集（文库本，全九种）"),
+        ("福尔摩斯探案全集（修订版，全九册）", "亚瑟·柯南·道尔", "9787559892973", "福尔摩斯探案全集（修订版，全八册）"),
+        ("福尔摩斯探案全集", "亚瑟·柯南·道尔", "9787559892973", "福尔摩斯探案全集：第一卷"),
+        ("研究", "亚瑟·柯南·道尔", "9787559892973", "文库本研究")
+    ])
+    func setTitlesPreserveEditionAnchors(title: String, author: String, isbn: String, matchedTitle: String) {
+        let json = #"{"status":"ok","identity":{"matched_title":"\#(matchedTitle)","matched_author":"亚瑟·柯南·道尔","matched_isbn":"9787559892973"},"fields":{}}"#
+        expectIdentityMismatch {
+            try AIEnrichmentContract.validateRetrievalResponse(
+                json, for: BookDraft(title: title, author: author, isbn: isbn),
+                endpoint: AIPlatformPreset.bailian.defaultEndpoint, requestedFields: [.publisher]
+            )
+        }
+    }
+
     @Test("事实检索在 ISBN 与作者都一致时接受冒号副标题")
     func retrievalAcceptsColonSubtitleAnchoredByISBN() throws {
         let json = #"{"status":"ok","identity":{"matched_title":"不绝文脉：芝大中华文明课","matched_author":"[美] 艾恺","matched_isbn":"9787108036681"},"fields":{"publisher":{"value":"生活·读书·新知三联书店","sources":["https://book.douban.com/subject/38455223/"]}}}"#

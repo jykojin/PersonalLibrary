@@ -11,7 +11,8 @@ final class PersonalLibraryUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
         app.tabBars.buttons["更多"].tap()
-        app.buttons["微信读书同步"].tap()
+        // 有过同步时，此行的无障碍标签还会包含上次同步时间。
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "微信读书同步")).firstMatch.tap()
         app.buttons["Skill API"].tap()
         app.buttons["配置 API Key"].tap()
         XCTAssertTrue(app.navigationBars["配置 Skill API"].waitForExistence(timeout: 5))

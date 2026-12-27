@@ -34,6 +34,7 @@ struct AIEnrichmentIssue: Equatable, Sendable {
     let reason: String
     var recovery: AIEnrichmentRecovery = .retry
     var comparison: BookIdentityMatcher.Comparison?
+    var readerExplanation: String? = nil
 }
 
 struct AIEnrichmentOutcome: Sendable {
@@ -93,10 +94,12 @@ struct AIEnrichmentService: AIEnriching, Sendable {
         var finalStatus: LookupSourceStatus = .notFound
         var issues: [AIEnrichmentIssue] = []
 
-        func recordIssue(at stage: AIEnrichmentStage, recovery: AIEnrichmentRecovery, comparison: BookIdentityMatcher.Comparison?) {
+        func recordIssue(at stage: AIEnrichmentStage, recovery: AIEnrichmentRecovery,
+                         comparison: BookIdentityMatcher.Comparison?, readerExplanation: String? = nil) {
             switch finalStatus {
             case .retryableFailure(let reason), .fatalFailure(let reason), .validationRejected(let reason), .error(let reason):
-                issues.append(AIEnrichmentIssue(stage: stage, reason: reason, recovery: recovery, comparison: comparison))
+                issues.append(AIEnrichmentIssue(stage: stage, reason: reason, recovery: recovery,
+                                                comparison: comparison, readerExplanation: readerExplanation))
             default:
                 break
             }
@@ -287,13 +290,16 @@ struct AIEnrichmentService: AIEnriching, Sendable {
 
         if targets.contains(.aiIntroduction), current.missingFields.contains(.aiIntroduction) {
             let factStatus = finalStatus
+            let requiresSearchReferences = config.usesBailianMultimodalSearchReferences
             let completionTokenBudgets = [12_288, 16_384]
             let thinkingBudget = 4_096
             var previousFailure: String?
             var introductionAccepted = false
             var recovery = AIEnrichmentRecovery.retry
             var comparison: BookIdentityMatcher.Comparison?
+            var readerExplanation: String?
             for (attempt, completionTokenBudget) in completionTokenBudgets.enumerated() {
+                readerExplanation = nil
                 rejections.removeValue(forKey: .aiIntroduction)
                 await onProgress?(attempt == 0 ? "AI 正在撰写简介，可能需要几分钟…" : "AI 正在根据核验结果重新撰写简介…")
                 do {
@@ -301,19 +307,15 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                         stage: .introduction,
                         attempt: attempt + 1,
                         request: AICompletionRequest(
-                            messages: [
-                                AIChatMessage(
-                                    role: "user",
-                                    content: AIIntroductionContract.prompt(
-                                        for: current,
-                                        previousFailure: previousFailure
-                                    )
-                                )
-                            ],
+                            messages: AIIntroductionContract.messages(
+                                for: current, previousFailure: previousFailure,
+                                requiresSearchReferences: requiresSearchReferences
+                            ),
                             maximumCompletionTokens: completionTokenBudget,
                             enableThinking: true,
                             thinkingBudget: thinkingBudget,
-                            timeoutInterval: Self.timeInterval(from: introductionTimeout)
+                            timeoutInterval: Self.timeInterval(from: introductionTimeout),
+                            requiresSearchReferences: requiresSearchReferences
                         ),
                         timeout: introductionTimeout
                     )
@@ -331,7 +333,8 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     let validated = try AIIntroductionContract.validateResponse(
                         response.content,
                         for: current,
-                        endpoint: config.endpoint
+                        endpoint: config.endpoint,
+                        searchReferences: requiresSearchReferences ? response.searchReferences ?? [:] : nil
                     )
                     let candidate = BookDraft(
                         title: "",
@@ -354,6 +357,7 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                 } catch let error as AIIntroductionValidationError {
                     recovery = .retryContent
                     let reason = error.localizedDescription
+                    readerExplanation = error.readerExplanation
                     let diagnostic: AppLogger.Message = error == .missingBookTitle
                         ? " 首段未匹配到已核验书名"
                         : " 未通过校验: \(reason)"
@@ -361,7 +365,7 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                         AIEnrichmentTimingLog.attempt(.introduction, number: attempt + 1) + diagnostic,
                         category: "AIEnrichment"
                     )
-                    previousFailure = reason
+                    previousFailure = error.retryFeedback
                     rejections[.aiIntroduction] = reason
                     finalStatus = .validationRejected(reason)
                     if case .identityMismatch(let detail) = error {
@@ -377,7 +381,9 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     break
                 }
             }
-            if !introductionAccepted { recordIssue(at: .introduction, recovery: recovery, comparison: comparison) }
+            if !introductionAccepted {
+                recordIssue(at: .introduction, recovery: recovery, comparison: comparison, readerExplanation: readerExplanation)
+            }
         }
 
         return outcome()

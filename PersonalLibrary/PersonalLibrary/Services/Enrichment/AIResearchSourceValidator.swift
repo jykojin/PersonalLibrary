@@ -5,9 +5,18 @@ enum AIResearchSourceValidator {
     static var verificationDisclaimer: String { verificationLog.sanitized }
     static let verificationLog: AppLogger.Message = "来源 URL 仅作核验线索，App 未独立读取并逐字验证网页正文。"
 
-    static func validate(_ values: [String], endpoint: URL) -> [URL]? {
+    static func validate(_ values: [String], endpoint: URL, searchReferences: [String: String]? = nil) -> [URL]? {
         guard !values.isEmpty else { return nil }
-        let urls = values.compactMap(URL.init(string:))
+        let candidates: [String]
+        if let searchReferences {
+            let indexedURLs = Set(searchReferences.values)
+            candidates = values.compactMap { value in
+                searchReferences[value] ?? (indexedURLs.contains(value) ? value : nil)
+            }
+        } else {
+            candidates = values
+        }
+        let urls = candidates.compactMap(URL.init(string:))
         guard urls.count == values.count,
               urls.allSatisfy({ isAllowed($0, endpoint: endpoint) }) else {
             return nil

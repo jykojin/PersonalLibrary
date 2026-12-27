@@ -31,18 +31,46 @@ enum CoverImageProcessor {
     /// - 线程安全（ImageIO / UIImage(cgImage:).jpegData 均可在后台调用）。
     static func thumbnailData(from data: Data) -> Data {
         guard data.count > passthroughBelowBytes else { return data }
-
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let cgThumb = thumbnail(of: source),
               let jpeg = UIImage(cgImage: cgThumb).jpegData(compressionQuality: jpegQuality)
         else {
             return data
         }
         return jpeg.count < data.count ? jpeg : data
+    }
+
+    /// 外部目录可能返回 HTTP 200 的错误页面或一个占位像素。仅接受可解码的封面。
+    static func catalogThumbnail(from data: Data) -> Data? {
+        guard let (source, width, height) = coverSource(from: data),
+              let image = thumbnail(of: source) else { return nil }
+        let resized = max(width, height) > Int(maxPixelSize)
+        if !resized && data.count <= passthroughBelowBytes { return data }
+        guard let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: jpegQuality) else { return nil }
+        return resized || jpeg.count < data.count ? jpeg : data
+    }
+
+    /// 编辑时核对旧库中已有的封面，只解码一个像素判断内容能否读取。
+    static func isUsableStoredCover(_ data: Data) -> Bool {
+        guard let (source, _, _) = coverSource(from: data) else { return false }
+        return thumbnail(of: source, maxSize: 1) != nil
+    }
+
+    private static func coverSource(from data: Data) -> (CGImageSource, Int, Int)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 1,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 1 else { return nil }
+        return (source, width, height)
+    }
+
+    private static func thumbnail(of source: CGImageSource, maxSize: CGFloat = maxPixelSize) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSize
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

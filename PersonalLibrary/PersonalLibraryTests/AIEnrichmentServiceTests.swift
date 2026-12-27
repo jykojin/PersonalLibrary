@@ -774,6 +774,8 @@ struct AIEnrichmentServiceTests {
 
         #expect(outcome.tokenUsage == .unknown)
         #expect(await client.requestCount == 2)
+        #expect(outcome.issues.first?.reason.contains("503") == true)
+        #expect(outcome.issues.first?.readerExplanation == nil)
     }
 
     @Test("AI简介第一次验证失败后携带原因重试一次")
@@ -795,6 +797,59 @@ struct AIEnrichmentServiceTests {
         #expect(outcome.tokenUsage == AITokenUsage(input: 30, output: 35, total: 65))
         #expect(await client.requests.count == 2)
         #expect(await client.requests[1].messages.last?.content.contains("上一次未通过验证") == true)
+    }
+
+    @Test("AI 简介区分资料不足、模型无法联网和其他模型错误，并向重试提供安全原因", arguments: [
+        (#"{"status":"unverified"}"#, "联网资料不足，未能核实这本书的版本",
+         "网上找到的资料不足以确认这本书的版本，暂时无法生成简介。"),
+        (#"{"status":"error","identity":{"matched_title":"","matched_author":"","matched_isbn":""},"sections":[],"sources":[],"error":"当前环境未提供联网检索工具，无法联网交叉核实。私有错误标记"}"#,
+         "模型报告此次无法使用联网检索工具，未能核实这本书", "AI 这次没能联网查到这本书，暂时无法生成简介。"),
+        (#"{"status":"error","error":"私有错误标记"}"#, "模型报告本次简介请求失败，未返回可核验的结果",
+         "AI 这次没能完成简介。")
+    ])
+    func reportsIntroductionVerificationFailure(response: String, reason: String, explanation: String) async {
+        let reply = AICompletionResponse(content: response, usage: .unknown)
+        let client = SequencedAICompletionClient(responses: [reply, reply])
+        let service = AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        let draft = BookDraft(title: "春天存留", author: "沈书枝", isbn: "9787575314237")
+
+        let outcome = await service.enrich(draft: draft, targets: [.aiIntroduction])
+
+        #expect(outcome.draft == draft)
+        #expect(outcome.evidence.isEmpty)
+        #expect(outcome.rejections[.aiIntroduction] == reason)
+        #expect(outcome.issues == [.init(stage: .introduction, reason: reason, recovery: .retryContent,
+                                        readerExplanation: explanation)])
+        let requests = await client.requests
+        #expect(requests.count == 2)
+        let prompt = requests.last?.messages.last?.content ?? ""
+        #expect(prompt.contains(reason))
+        #expect(prompt.contains("请分别用 ISBN、书名与作者重新检索"))
+        #expect(prompt.contains(#"{"status":"unverified"}"#))
+        #expect(!prompt.contains("私有错误标记"))
+    }
+
+    @Test("简介内容问题使用读者能理解的主提示，详情保留具体拒绝原因")
+    func explainsRejectedIntroductionToReader() async {
+        let incomplete = "AI 返回的内容不完整，暂时无法生成简介。"
+        let markdown = validIntroductionJSON().replacingOccurrences(of: "由示例作者创作", with: "**由示例作者创作**")
+        let cases = [
+            ("{", "返回内容不是完整 JSON", incomplete),
+            (#"{"status":"ok"}"#, "返回 JSON 的字段结构不符合要求", incomplete),
+            (validIntroductionJSON(sources: []), "AI简介缺少有效研究来源", "AI 没有提供可以核实这篇简介的网页来源。"),
+            (markdown, "AI简介必须是纯文本，不能包含 Markdown", "AI 生成的简介带有多余的排版标记，暂时无法采用。")
+        ]
+        let draft = BookDraft(title: "示例图书", author: "示例作者")
+        for (response, detail, explanation) in cases {
+            let reply = AICompletionResponse(content: response, usage: .unknown)
+            let client = SequencedAICompletionClient(responses: [reply, reply])
+            let service = AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+
+            let outcome = await service.enrich(draft: draft, targets: [.aiIntroduction])
+
+            #expect(outcome.issues.first?.readerExplanation == explanation)
+            #expect(outcome.issues.first?.reason == detail)
+        }
     }
 
     @Test("AI简介身份不匹配时不重写，避免同样输入再耗一次完整生成")
@@ -1001,7 +1056,68 @@ struct AIEnrichmentServiceTests {
         #expect(outcome.tokenUsage == AITokenUsage(input: Int.max, output: Int.max, total: Int.max))
     }
 
-    private func validIntroductionJSON(matchedTitle: String = "示例图书") -> String {
+    @Test("Qwen4 简介只能引用此次原生检索中实际存在且可用的网页", arguments: [
+        (["https://research.example/books/1"], ["[ref_1]": "https://research.example/books/1"], true),
+        (["[ref_1]", "[ref_9]"], ["[ref_1]": "https://research.example/books/1"], false),
+        (["https://research.example/books/1"], ["[ref_1]": "https://research.example/books/2"], false),
+        (["[ref_1]"], ["[ref_1]": "https://dashscope.aliyuncs.com/private"], false),
+        (["https://research.example/books/1"], [:], false),
+        ([], ["[ref_1]": "https://research.example/books/1"], false),
+        (["https://research.example/books/1"], nil, false)
+    ] as [([String], [String: String]?, Bool)])
+    func bindsIntroductionSourcesToNativeSearch(sources: [String], references: [String: String]?, accepts: Bool) async {
+        let response = AICompletionResponse(
+            content: validIntroductionJSON(sources: sources), usage: .unknown, searchReferences: references
+        )
+        let client = SequencedAICompletionClient(responses: [response, response])
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: client, config: config)
+        let result = await service.enrich(draft: BookDraft(title: "示例图书", author: "示例作者"), targets: [.aiIntroduction])
+        if accepts {
+            #expect(result.status == .found)
+            #expect(result.evidence[.aiIntroduction]?.map(\.absoluteString) == ["https://research.example/books/1"])
+        } else {
+            #expect(result.draft.aiIntroduction == nil)
+            #expect(result.evidence[.aiIntroduction] == nil)
+            #expect(result.rejections[.aiIntroduction] == AIIntroductionValidationError.missingResearchSources.localizedDescription)
+        }
+    }
+
+    @Test("Qwen4 正文内的平台引用仅在本次检索与简介来源都能核实时移除", arguments: [
+        ("写到此处[ref_3][ref_5]。下一处[ref_3]。", nil),
+        ("另一来源[ref_9]。", AIIntroductionValidationError.missingResearchSources),
+        ("未列入来源[ref_8]。", AIIntroductionValidationError.missingResearchSources),
+        ("这里有**粗体**[ref_3]。", AIIntroductionValidationError.markdownNotAllowed),
+        ("链接[ref_3](https://somewhere.example)。", AIIntroductionValidationError.markdownNotAllowed)
+    ] as [(String, AIIntroductionValidationError?)])
+    func normalizesOnlyVerifiedInlineCitations(suffix: String, expectedError: AIIntroductionValidationError?) async {
+        let url = "https://research.example/books/"
+        let response = AICompletionResponse(
+            content: validIntroductionJSON(sources: ["[ref_3]", url + "5"], overviewSuffix: suffix), usage: .unknown,
+            searchReferences: ["[ref_3]": url + "3", "[ref_5]": url + "5", "[ref_8]": url + "8"]
+        )
+        let client = SequencedAICompletionClient(responses: [response, response])
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let outcome = await AIEnrichmentService(client: client, config: config)
+            .enrich(draft: BookDraft(title: "示例图书", author: "示例作者"), targets: [.aiIntroduction])
+        if let expectedError {
+            #expect(outcome.rejections[.aiIntroduction] == expectedError.localizedDescription)
+            #expect(outcome.draft.aiIntroduction == nil)
+        } else {
+            #expect(outcome.draft.aiIntroduction?.contains("写到此处。下一处。") == true)
+            #expect(outcome.draft.aiIntroduction?.contains("[ref_") == false)
+            #expect(outcome.evidence[.aiIntroduction]?.map(\.absoluteString) == [url + "3", url + "5"])
+        }
+    }
+
+    private func validIntroductionJSON(
+        matchedTitle: String = "示例图书", sources: [String] = ["https://research.example/books/1"],
+        overviewSuffix: String = ""
+    ) -> String {
         let headings = ["《示例图书》的创作坐标", "核心主题与叙事笔法", "阅读节奏及思想回响", "同类作品比较与延伸阅读"]
         let prefixes = [
             "《示例图书》由示例作者创作，置于特定时代背景，采用小说体裁，聚焦核心内容并确立作品定位。",
@@ -1027,7 +1143,7 @@ struct AIEnrichmentServiceTests {
             return [
                 "kind": ["overview", "analysis", "experience", "recommendations"][index],
                 "heading": heading,
-                "content": prefixes[index] + padding
+                "content": prefixes[index] + padding + (index == 0 ? overviewSuffix : "")
             ]
         }
         let object: [String: Any] = [
@@ -1038,7 +1154,7 @@ struct AIEnrichmentServiceTests {
                 "matched_isbn": ""
             ],
             "sections": sections,
-            "sources": ["https://research.example/books/1"],
+            "sources": sources,
             "comparison_books": [[
                 "title": "真实对比书",
                 "reason": "两本书都讨论个体选择与时代环境的关系",

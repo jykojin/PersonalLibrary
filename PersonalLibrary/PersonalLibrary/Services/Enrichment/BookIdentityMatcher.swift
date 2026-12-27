@@ -54,12 +54,8 @@ enum BookIdentityMatcher {
                 && hasValidRequestedISBN
                 && (explicitMainTitle(candidateTitle) == normalizedRequestedTitle
                     || explicitMainTitle(requestedTitle) == normalizedCandidateTitle)
-            var permitsSourceDecoration = false
-            if hasValidRequestedISBN && authorsMatch {
-                let anchoredRequestedTitle = BookTextNormalizer.normalizedISBNAnchoredTitle(requestedTitle)
-                permitsSourceDecoration = !anchoredRequestedTitle.isEmpty
-                    && anchoredRequestedTitle == BookTextNormalizer.normalizedISBNAnchoredTitle(candidateTitle)
-            }
+            let permitsSourceDecoration = hasValidRequestedISBN && authorsMatch
+                && BookTextNormalizer.isbnAnchoredTitlesMatch(requestedTitle, candidateTitle)
             guard permitsSubtitleVariant || permitsSourceDecoration else { return false }
         }
 
@@ -146,7 +142,9 @@ enum BookIdentityMatcher {
         let mainTitle = String(value[..<separator])
         let subtitle = String(value[value.index(after: separator)...])
         guard !mainTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              subtitle.range(of: #"^\s*(?:第\s*[0-9０-９一二三四五六七八九十百零〇两兩]+\s*|[上中下])[册冊卷部]"#,
+                             options: .regularExpression) == nil else {
             return nil
         }
         let normalizedMainTitle = BookTextNormalizer.normalizedTitle(mainTitle)

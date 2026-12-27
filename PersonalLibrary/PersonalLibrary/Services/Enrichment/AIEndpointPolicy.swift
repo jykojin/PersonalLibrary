@@ -173,10 +173,10 @@ enum AIEndpointPolicy {
         }
     }
 
-    private static func isVPNFakeIPv4(_ host: String) -> Bool {
-        guard let octets = ipv4Octets(host) else { return false }
-        return octets[0] == 198
-            && (18...19).contains(octets[1])
+    fileprivate static func isVPNFakeIPv4(_ host: String) -> Bool {
+        var ipv4 = in_addr()
+        guard inet_pton(AF_INET, host, &ipv4) == 1 else { return false }
+        return withUnsafeBytes(of: ipv4) { $0[0] == 198 && (18...19).contains($0[1]) }
     }
 
     private static func ipv4Octets(_ host: String) -> [UInt8]? {
@@ -187,6 +187,33 @@ enum AIEndpointPolicy {
 
 protocol AIHostAddressResolving: Sendable {
     func resolve(_ host: String) async throws -> [String]
+}
+
+struct CatalogCoverHostResolver: AIHostAddressResolving {
+    var system: any AIHostAddressResolving = SystemAIHostResolver()
+    var publicDNS: any AIHostAddressResolving = CatalogPublicDNSResolver()
+
+    func resolve(_ host: String) async throws -> [String] {
+        let addresses = try await system.resolve(host)
+        guard !addresses.isEmpty, addresses.allSatisfy(AIEndpointPolicy.isVPNFakeIPv4),
+              Self.isOfficialCatalogHost(host.lowercased()) else { return addresses }
+        try Task.checkCancellation()
+        let publicAddresses = try await publicDNS.resolve(host)
+        try AIEndpointPolicy.validateResolvedAddresses(publicAddresses, for: host, purpose: .publicCover)
+        return publicAddresses
+    }
+
+    /// 仅向备用 DNS 查询已知书目服务及其固定格式的图片主机名。
+    /// 书目字段、图片路径和用户导入的任意子域名不进入 DNS 查询。
+    private static func isOfficialCatalogHost(_ host: String) -> Bool {
+        switch host {
+        case "book.douban.com", "covers.openlibrary.org", "books.google.com", "books.googleapis.com":
+            return true
+        default:
+            return host.wholeMatch(of: /^img[0-9]{1,2}\.doubanio\.com$/) != nil
+                || host.wholeMatch(of: /^img[0-9]{1,2}m[0-9]{1,2}\.ddimg\.cn$/) != nil
+        }
+    }
 }
 
 struct SystemAIHostResolver: AIHostAddressResolving {

@@ -40,19 +40,31 @@ final class AddBookISBNForm {
                 fields = next
             } else {
                 if fields.bookType != oldValue.bookType { invalidate() }
+                if hasAutomaticCover,
+                   (!oldValue.title.isEmpty && fields.title != oldValue.title ||
+                    BookIdentityMatcher.isKnownAuthor(oldValue.author) && fields.author != oldValue.author) {
+                    hasAutomaticCover = false
+                    fields.coverImageData = nil
+                    fields.coverImageURL = nil
+                }
                 automaticText = automaticText.filter { fields[keyPath: $0.key] == $0.value }
             }
         }
     }
     private var automaticText: [WritableKeyPath<ISBNLookupFields, String>: String] = [:]
     private var automaticDoubanURL: String?
-    private var hasAutomaticCover = false
+    private(set) var hasAutomaticCover = false
+    private(set) var identityGeneration = UUID()
+    private(set) var isWaitingForScanAI = false
     private var activeRequest: UUID?
     private var coverSelection = UUID()
     private(set) var lookupError: String?
     var isLookingUp: Bool { activeRequest != nil }
+    var canSave: Bool { !fields.title.isEmpty && !fields.author.isEmpty && !isWaitingForScanAI }
 
     func invalidate() {
+        identityGeneration = UUID()
+        isWaitingForScanAI = false
         activeRequest = nil
         lookupError = nil
     }
@@ -62,6 +74,35 @@ final class AddBookISBNForm {
         hasAutomaticCover = false
         fields.coverImageData = data
         fields.coverImageURL = nil
+    }
+
+    func fetchMissingCover(
+        mode: EnrichmentMode,
+        fetch: (ISBNLookupFields) async -> CatalogCoverLookupResult = { fields in
+            await CoverFetchService.shared.lookupCover(
+                coverImageURL: fields.coverImageURL, isbn: fields.isbn, doubanURL: fields.doubanURL,
+                title: fields.title, author: fields.author
+            )
+        }
+    ) async -> EnrichmentCoverStatus? {
+        guard mode != .aiIntroductionOnly, fields.coverImageData == nil, !Task.isCancelled else { return nil }
+        let initial = fields
+        let generation = identityGeneration
+        let selection = coverSelection
+        let result = await fetch(initial)
+        guard !Task.isCancelled, identityGeneration == generation, coverSelection == selection,
+              fields.title == initial.title, fields.author == initial.author,
+              fields.doubanURL == initial.doubanURL, fields.coverImageURL == initial.coverImageURL,
+              fields.coverImageData == nil else { return nil }
+        switch result {
+        case .found(let data):
+            fields.coverImageData = data
+            hasAutomaticCover = true
+            return .found
+        case .noVerifiedCover: return .notFound
+        case .unavailable(let issue): return .unavailable(issue)
+        case .cancelled: return nil
+        }
     }
 
     func applyEnrichedDraft(_ outcome: EnrichmentOutcome) {
@@ -90,7 +131,8 @@ final class AddBookISBNForm {
         isbn: String,
         fetch: (String) async throws -> ISBNLookupResult?,
         download: (String) async -> Data?,
-        localAuthorDescription: (String) -> String?
+        localAuthorDescription: (String) -> String?,
+        afterScan: (() -> Void)? = nil
     ) async {
         guard !isbn.isEmpty, fields.isbn == isbn, !Task.isCancelled else { return }
         let initial = fields
@@ -98,7 +140,19 @@ final class AddBookISBNForm {
         let request = UUID()
         activeRequest = request
         lookupError = nil
-        defer { if activeRequest == request { activeRequest = nil } }
+        // The camera also reads ordinary product barcodes. Only book EANs can initiate paid AI.
+        let isBookBarcode = isbn.count == 13 && (isbn.hasPrefix("978") || isbn.hasPrefix("979")) && isbn.allSatisfy(\.isNumber)
+        isWaitingForScanAI = afterScan != nil && isBookBarcode
+        var expected = initial
+
+        defer {
+            if activeRequest == request {
+                let continueScan = isWaitingForScanAI && current(expected)
+                activeRequest = nil
+                isWaitingForScanAI = false
+                if continueScan { afterScan?() }
+            }
+        }
 
         func current(_ expected: ISBNLookupFields) -> Bool {
             activeRequest == request && !Task.isCancelled && fields.isbn == isbn &&
@@ -113,7 +167,9 @@ final class AddBookISBNForm {
             let result = try await fetch(isbn)
             guard current(initial) else { return }
             guard let result else {
-                lookupError = "未找到该 ISBN 对应的书籍信息。ISBN 已保留，请填写书名和作者后保存，或尝试智能补全。"
+                lookupError = isWaitingForScanAI
+                    ? "书目网站未找到这个 ISBN 对应的记录。"
+                    : "未找到该 ISBN 对应的书籍信息。ISBN 已保留，请填写书名和作者后保存，或尝试智能补全。"
                 return
             }
 
@@ -144,6 +200,7 @@ final class AddBookISBNForm {
                 automaticDoubanURL = url
             }
             fields = next
+            expected = next
             automaticText.merge(supplied) { _, new in new }
 
             // A cover chosen by the reader has data and no source URL.
@@ -159,8 +216,10 @@ final class AddBookISBNForm {
                 fields.coverImageURL = url
                 hasAutomaticCover = true
             }
+        } catch is CancellationError {
+            if activeRequest == request { isWaitingForScanAI = false }
         } catch {
-            if current(initial) { lookupError = "查询失败：\(error.localizedDescription)" }
+            if current(initial) { lookupError = "ISBN 书目查询失败：\(error.localizedDescription)" }
         }
     }
 }

@@ -145,37 +145,30 @@ struct AICompletionClientTests {
         #expect(!expected.localizedDescription.contains("private-response-marker"))
     }
 
-    @Test("同一补全按百炼模型选择同域原生书目接口，再用 Chat 生成简介", arguments: [
+    @Test("百炼 Qwen4 用同域原生检索生成有引用的简介，其他模型保留 Chat 简介", arguments: [
         ("qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
         ("qwen4-max", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
         ("qwen4-max-preview", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
         ("qwen4-max", "https://dashscope.aliyuncs.com/compatible-mode/v1/"),
         ("qwen4-max", "https://workspace-example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
     ])
-    func nativeFactsThenChatIntroduction(model: String, baseURL: String) async throws {
-        let facts = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"price":{"value":"人民币88元","sources":["[ref_1]"]}}}"#
+    func routesBibliographyAndIntroductionSearch(model: String, baseURL: String) async throws {
+        let isbn = "9787575314237"
+        let facts = #"{"status":"ok","identity":{"matched_title":"春天存留","matched_author":"沈书枝","matched_isbn":"9787575314237"},"fields":{"price":{"value":"人民币88元","sources":["[ref_1]"]}}}"#
         let multimodal = model != "qwen-plus"
         let factContent: Any = multimodal ? [["text": String(facts.prefix(12))], ["text": String(facts.dropFirst(12))]] as Any : facts
         let native: [String: Any] = ["output": [
             "choices": [["message": ["content": factContent]]],
             "search_info": ["search_results": [["index": 1, "url": "https://research.example/book"]]]
         ]]
-        let introduction: [String: Any] = [
-            "status": "ok",
-            "identity": ["matched_title": "示例图书", "matched_author": "示例作者", "matched_isbn": ""],
-            "sections": [
-                ["kind": "overview", "heading": "书中的时代坐标", "content": "《示例图书》讨论个人与时代的联系。"],
-                ["kind": "analysis", "heading": "叙述视角的变化", "content": "通过不同人物的选择展开分析。"],
-                ["kind": "experience", "heading": "缓慢展开的思考", "content": "细节留给读者反复思考的空间。"],
-                ["kind": "recommendations", "heading": "适合关注历史的读者", "content": "可以进一步阅读同一时期的相关著作。"]
-            ],
-            "sources": ["https://research.example/book"]
-        ]
-        let introText = String(data: try JSONSerialization.data(withJSONObject: introduction), encoding: .utf8)!
+        let introText = try springIntroduction(source: multimodal ? "[ref_2]" : "https://research.example/introduction")
         let chat: [String: Any] = ["choices": [["message": ["content": introText]]]]
+        let introductionData = multimodal
+            ? try nativeIntroductionReply(content: introText, indexedURL: "https://research.example/introduction")
+            : try JSONSerialization.data(withJSONObject: chat)
         let http = SequenceHTTPDataClient(responses: [
             (try JSONSerialization.data(withJSONObject: native), 200, [:]),
-            (try JSONSerialization.data(withJSONObject: chat), 200, [:])
+            (introductionData, 200, [:])
         ])
         let endpoint = try #require(URL(string: baseURL))
         var config = AIConfig(platform: .bailian, endpoint: endpoint,
@@ -183,14 +176,17 @@ struct AICompletionClientTests {
         config.verifiedSearchConfigurationID = config.searchConfigurationID
         let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: config)
 
-        let outcome = await service.enrich(draft: BookDraft(title: "示例图书", author: "示例作者"), targets: [.price, .aiIntroduction])
+        let draft = BookDraft(title: "春天存留", author: "沈书枝", isbn: isbn)
+        let outcome = await service.enrich(draft: draft, targets: [.price, .aiIntroduction])
 
         #expect(outcome.status == .found)
         #expect(outcome.draft.price == "人民币88元")
-        #expect(outcome.draft.aiIntroduction?.contains("示例图书") == true)
+        #expect(outcome.draft.aiIntroduction?.contains("春天存留") == true)
+        #expect(outcome.evidence[.aiIntroduction]?.map(\.absoluteString) == ["https://research.example/introduction"])
         let requests = await http.requests
         let nativeService = multimodal ? "multimodal-generation" : "text-generation"
-        #expect(requests.compactMap { $0.url?.path } == ["/api/v1/services/aigc/\(nativeService)/generation", "/compatible-mode/v1/chat/completions"])
+        let nativePath = "/api/v1/services/aigc/\(nativeService)/generation"
+        #expect(requests.compactMap { $0.url?.path } == [nativePath, multimodal ? nativePath : "/compatible-mode/v1/chat/completions"])
         #expect(requests.allSatisfy { $0.url?.host == endpoint.host })
         #expect(outcome.evidence[.price] == [URL(string: "https://research.example/book")!])
         let factRequest = try #require(requests.first)
@@ -211,11 +207,77 @@ struct AICompletionClientTests {
         }
         let introRequest = try #require(requests.last)
         let body = try #require(JSONSerialization.jsonObject(with: introRequest.httpBody!) as? [String: Any])
-        #expect((body["response_format"] as? [String: String])?["type"] == "json_object")
-        #expect(body["enable_thinking"] as? Bool == true)
-        #expect(body["thinking_budget"] as? Int == 4_096)
-        #expect(body["parameters"] == nil)
-        #expect((body["search_options"] as? [String: Any])?["enable_source"] == nil)
+        if multimodal {
+            let input = try #require(body["input"] as? [String: Any])
+            let messages = try #require(input["messages"] as? [[String: Any]])
+            #expect(messages.compactMap { $0["role"] as? String } == ["system", "user"])
+            let query = try #require((messages.last?["content"] as? [[String: String]])?.first?["text"])
+            #expect(query.contains(draft.title) && query.contains(draft.author) && query.contains(isbn))
+            let parameters = try #require(body["parameters"] as? [String: Any])
+            let search = try #require(parameters["search_options"] as? [String: Any])
+            #expect(parameters["enable_search"] as? Bool == true)
+            #expect(search["forced_search"] as? Bool == true && search["enable_source"] as? Bool == true)
+            #expect(search["enable_citation"] as? Bool == true && search["citation_format"] as? String == "[ref_<number>]")
+        } else {
+            #expect((body["response_format"] as? [String: String])?["type"] == "json_object")
+            #expect(body["enable_thinking"] as? Bool == true)
+            #expect(body["thinking_budget"] as? Int == 4_096)
+            #expect(body["parameters"] == nil)
+            #expect((body["search_options"] as? [String: Any])?["enable_source"] == nil)
+        }
+    }
+
+    @Test("《春天存留》首次联网失败后原生重试成功，只保留本轮来源和已填书目")
+    func retriesSpringIntroductionAfterUnavailableSearch() async throws {
+        let refusal = #"{"status":"error","identity":{"matched_title":"","matched_author":"","matched_isbn":""},"sections":[],"sources":[],"error":"当前环境未提供联网检索工具，无法联网交叉核实。"}"#
+        let source = try #require(URL(string: "https://research.example/verified-introduction"))
+        let success = try springIntroduction(source: "[ref_2]")
+        let http = SequenceHTTPDataClient(responses: [
+            (try nativeIntroductionReply(content: refusal, indexedURL: "https://research.example/first-search"), 200, [:]),
+            (try nativeIntroductionReply(content: success, indexedURL: source.absoluteString), 200, [:])
+        ])
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: config)
+        let draft = BookDraft(title: "春天存留", author: "沈书枝", isbn: "9787575314237",
+                              publisher: "译林出版社", publishDate: PublicationDateParser.parse("2026-09"), totalPages: 398)
+
+        let outcome = await service.enrich(draft: draft, targets: [.aiIntroduction])
+
+        let paths = await http.requests.compactMap { $0.url?.path }
+        #expect(paths == Array(repeating: "/api/v1/services/aigc/multimodal-generation/generation", count: 2))
+        #expect(outcome.status == .found)
+        #expect(outcome.issues.isEmpty && outcome.rejections.isEmpty)
+        #expect(outcome.evidence == [.aiIntroduction: [source]])
+        var expected = draft
+        let introduction = try #require(outcome.draft.aiIntroduction)
+        #expect(introduction.contains("《春天存留》"))
+        expected.aiIntroduction = introduction
+        #expect(outcome.draft == expected)
+    }
+
+    private func springIntroduction(source: String) throws -> String {
+        let introduction: [String: Any] = [
+            "status": "ok",
+            "identity": ["matched_title": "春天存留", "matched_author": "沈书枝", "matched_isbn": "9787575314237"],
+            "sections": [
+                ["kind": "overview", "heading": "书中的时代坐标", "content": "《春天存留》讨论个人与时代的联系。"],
+                ["kind": "analysis", "heading": "叙述视角的变化", "content": "通过不同人物的选择展开分析。"],
+                ["kind": "experience", "heading": "缓慢展开的思考", "content": "细节留给读者反复思考的空间。"],
+                ["kind": "recommendations", "heading": "适合关注历史的读者", "content": "可以进一步阅读同一时期的相关著作。"]
+            ],
+            "sources": [source]
+        ]
+        return String(decoding: try JSONSerialization.data(withJSONObject: introduction), as: UTF8.self)
+    }
+
+    private func nativeIntroductionReply(content: String, indexedURL: String) throws -> Data {
+        let nativeIntroduction: [String: Any] = ["output": [
+            "choices": [["message": ["content": [["text": content]]]]],
+            "search_info": ["search_results": [["index": 2, "url": indexedURL]]]
+        ]]
+        return try JSONSerialization.data(withJSONObject: nativeIntroduction)
     }
 
     @Test("要求平台来源时不会把其他接口或地区的密钥迁移到百炼北京原生接口", arguments: [
