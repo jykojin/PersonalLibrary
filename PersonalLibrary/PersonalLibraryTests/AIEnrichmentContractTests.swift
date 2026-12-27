@@ -4,6 +4,26 @@ import Testing
 
 @Suite("AI Enrichment Contract Tests")
 struct AIEnrichmentContractTests {
+    @Test("书目协议分别指出 JSON 语法及具体结构问题", arguments: [
+        (#"{"status":"ok""#, "AI 返回内容不是完整 JSON"),
+        ("[]", "书目回复应为一个 JSON 对象"),
+        ("null", "书目回复应为一个 JSON 对象"),
+        (#"{"status":true}"#, "书目回复缺少有效的核实状态（status）"),
+        (#"{"status":"ok","identity":{}}"#, "书目回复缺少有效的图书身份（identity.matched_title）"),
+        (#"{"status":"ok","identity":{"matched_title":"西方哲学十五讲"},"fields":[]}"#, "书目回复的资料字段（fields）应为 JSON 对象")
+    ])
+    func distinguishesMalformedFactsFromSchemaFailures(reply: String, reason: String) {
+        do {
+            _ = try AIEnrichmentContract.validateRetrievalResponse(
+                reply, for: BookDraft(title: "西方哲学十五讲", author: ""),
+                endpoint: AIPlatformPreset.bailian.defaultEndpoint, requestedFields: [.publisher]
+            )
+            Issue.record("不符合书目协议的响应不能采用")
+        } catch {
+            #expect(error.localizedDescription == reason)
+        }
+    }
+
     @Test("平台来源编号不存在或映射到不安全 URL 时不接收事实", arguments: [
         ("[ref_99]", "https://research.example/book"),
         ("https://research.example/book", "https://research.example/book"),
@@ -236,13 +256,13 @@ struct AIEnrichmentContractTests {
     }
 
     @Test("身份不匹配的提示说明具体是哪一项不一致", arguments: [
-        ("另一本书", "示例作者", nil as String?, "书名不一致：库内《示例图书》，AI 核实为《另一本书》"),
-        ("示例图书", "其他作者", nil, "作者不一致：库内「示例作者」，AI 核实为「其他作者」"),
-        ("另一本书", "其他作者", nil, "书名和作者均不一致：库内《示例图书》/示例作者，AI 核实为《另一本书》/其他作者"),
-        ("示例图书", "示例作者", "9787559860774", "ISBN 不一致：库内 9787108036681，AI 核实为 9787559860774")
+        ("另一本书", "示例作者", nil as String?, BookIdentityMatcher.Mismatch.title),
+        ("示例图书", "其他作者", nil, BookIdentityMatcher.Mismatch.author),
+        ("另一本书", "其他作者", nil, BookIdentityMatcher.Mismatch.titleAndAuthor),
+        ("示例图书", "示例作者", "9787559860774", BookIdentityMatcher.Mismatch.isbn)
     ])
     func identityMismatchDescribesTheDifferingField(
-        title: String, author: String, matchedISBN: String?, expected: String
+        title: String, author: String, matchedISBN: String?, expected: BookIdentityMatcher.Mismatch
     ) throws {
         let isbnPart = matchedISBN.map { #","matched_isbn":"\#($0)""# } ?? ""
         let json = #"{"status":"ok","identity":{"matched_title":"\#(title)","matched_author":"\#(author)"\#(isbnPart)},"fields":{}}"#
@@ -256,8 +276,22 @@ struct AIEnrichmentContractTests {
             )
             Issue.record("应当身份不匹配")
         } catch let error as AIEnrichmentContractError {
-            #expect(error == .identityMismatch(expected))
-            #expect(error.localizedDescription == "身份不匹配：\(expected)")
+            guard case .identityMismatch(let detail) = error else {
+                Issue.record("应返回身份对照")
+                return
+            }
+            #expect(detail.kind == expected)
+            switch expected {
+            case .title:
+                #expect(detail.current == draft.title && detail.candidate == title)
+            case .author:
+                #expect(detail.current == draft.author && detail.candidate == author)
+            case .titleAndAuthor:
+                #expect(detail.current == "《\(draft.title)》 / \(draft.author)" && detail.candidate == "《\(title)》 / \(author)")
+            case .isbn, .unverifiedISBN:
+                #expect(detail.current == draft.isbn && detail.candidate == matchedISBN)
+            }
+            #expect(error.localizedDescription == "身份不匹配：\(expected.rawValue)")
         }
     }
 
@@ -275,14 +309,15 @@ struct AIEnrichmentContractTests {
             )
         }
 
-        let wrapped = "检索结果如下：\n" + mismatch
-        #expect(throws: AIEnrichmentContractError.invalidJSON) {
-            try AIEnrichmentContract.validateRetrievalResponse(
-                wrapped,
-                for: BookDraft(title: "示例图书", author: "示例作者"),
-                endpoint: URL(string: "https://api.example.com/v1")!,
-                requestedFields: [.publisher]
-            )
+        for wrapped in ["检索结果如下：\n" + mismatch, "```json\n" + mismatch + "\n``` [ref_1]", mismatch + "\n" + mismatch] {
+            #expect(throws: AIEnrichmentContractError.invalidJSON) {
+                try AIEnrichmentContract.validateRetrievalResponse(
+                    wrapped,
+                    for: BookDraft(title: "示例图书", author: "示例作者"),
+                    endpoint: URL(string: "https://api.example.com/v1")!,
+                    requestedFields: [.publisher]
+                )
+            }
         }
     }
 

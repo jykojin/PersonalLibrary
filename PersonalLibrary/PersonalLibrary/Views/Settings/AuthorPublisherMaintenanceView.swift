@@ -31,14 +31,7 @@ struct DataMaintenanceView: View {
     @State private var cleanResultMessage = ""
 
     // 批量增补进度
-    @State private var batchProgress: Double = 0
-    @State private var batchTotal: Int = 0
-    @State private var batchCurrent: Int = 0
-    @State private var batchStatusText: String = ""
-    @State private var batchSummary: EnrichmentBatchSummary?
-    @State private var isBatchRunning = false
-    @State private var batchTask: Task<Void, Never>?
-    @State private var batchCancelled = false  // 手动取消标志（跨 Task.detached）
+    @State private var batch = BatchEnrichmentState.shared
     @State private var aiAvailability = AIConfigAvailability.shared
 
     var body: some View {
@@ -77,11 +70,17 @@ struct DataMaintenanceView: View {
         } message: {
             Text(resultMessage)
         }
-        .alert("完成", isPresented: $showingCleanResult) {
+        .alert("处理结果", isPresented: $showingCleanResult) {
             Button("好的") {}
         } message: {
             Text(cleanResultMessage)
         }
+        .alert("批量补全", isPresented: Binding(
+            get: { batch.completionMessage != nil },
+            set: { if !$0 { batch.completionMessage = nil } }
+        )) {
+            Button("好的") { batch.completionMessage = nil }
+        } message: { Text(batch.completionMessage ?? "") }
         .alert("新增标签", isPresented: $showingAddTag) {
             TextField("标签名称", text: $newTagName)
             Button("添加") { addTag() }
@@ -105,7 +104,7 @@ struct DataMaintenanceView: View {
                         }
                     }
                 }
-                .disabled(isCleaning || isBatchRunning)
+                .disabled(isCleaning || batch.current())
 
                 Button {
                     Task { await normalizeMultiValues() }
@@ -118,7 +117,7 @@ struct DataMaintenanceView: View {
                         }
                     }
                 }
-                .disabled(isCleaning || isBatchRunning)
+                .disabled(isCleaning || batch.current())
             } header: {
                 Text("格式修正")
             } footer: {
@@ -127,36 +126,32 @@ struct DataMaintenanceView: View {
 
             Section {
                 Button {
-                    if isBatchRunning {
-                        batchCancelled = true
-                        batchTask?.cancel()
-                        batchStatusText = "正在停止…"
+                    if batch.current() {
+                        batch.cancel()
                     } else {
-                        batchCancelled = false
-                        batchTask = Task { await batchEnrichPaperBooks() }
+                        batch.start { await batchEnrichPaperBooks() }
                     }
                 } label: {
                     HStack {
                         Label(
-                            isBatchRunning ? (batchCancelled ? "正在停止…" : "停止补全") : "批量补全纸质书信息",
-                            systemImage: isBatchRunning ? "stop.circle" : "book.closed"
+                            batch.current() ? (batch.isStopping ? "正在停止…" : "停止补全") : "批量补全纸质书信息",
+                            systemImage: batch.current() ? "stop.circle" : "book.closed"
                         )
-                        .foregroundStyle(isBatchRunning ? .red : .accentColor)
+                        .foregroundStyle(batch.current() ? .red : .accentColor)
                         Spacer()
-                        if isBatchRunning {
+                        if batch.current() {
                             ProgressView().controlSize(.small)
                         }
                     }
                 }
-                .disabled(isCleaning || batchCancelled)
+                .disabled(isCleaning || batch.isStopping)
 
                 Button {
-                    batchCancelled = false
-                    batchTask = Task { await batchAIEnrichBooks() }
+                    batch.start { await batchAIEnrichBooks() }
                 } label: {
                     Label("批量 AI 智能补全", systemImage: "sparkles")
                 }
-                .disabled(isCleaning || isBatchRunning || !aiAvailability.isAvailable)
+                .disabled(isCleaning || batch.current() || !aiAvailability.isAvailable)
 
                 if EnrichmentBatchPolicy.shouldShowAISettingsLink(
                     isAIAvailable: aiAvailability.isAvailable
@@ -168,20 +163,18 @@ struct DataMaintenanceView: View {
             } header: {
                 Text("信息补全")
             } footer: {
-                Text("普通补全按豆瓣 → 当当 → Goodreads → Open Library 处理纸质书，并自动使用 AI 兜底；AI 批量补全适用于所有未归档载体。")
+                Text("普通补全先查纸质书的书目网站，已配置 AI 时继续查找缺项。批量 AI 可处理各类未归档图书，每本完成后自动保存。\(EnrichmentFormSection.aiUsageNotice)")
             }
 
             // 进度区域
-            if isBatchRunning {
+            if batch.current() {
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(batchStatusText)
+                        if !batch.bookTitle.isEmpty { Text(batch.bookTitle) }
+                        Text(batch.statusText)
                             .font(.subheadline)
-                        ProgressView(value: batchProgress)
-                        Text("\(batchCurrent)/\(batchTotal)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if let batchSummary {
+                        if let batchSummary = batch.summary {
+                            ProgressView(value: Double(batchSummary.completedCount), total: Double(batchSummary.totalCount))
                             Text(batchSummary.progressMessage)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -554,7 +547,7 @@ struct DataMaintenanceView: View {
         if totalFixes > 0 { rebuildCaches() }
     }
 
-    private func normalizeField(_ value: String, separators: CharacterSet) -> String {
+    nonisolated private func normalizeField(_ value: String, separators: CharacterSet) -> String {
         let parts = value.components(separatedBy: separators)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -572,7 +565,7 @@ struct DataMaintenanceView: View {
             bookIDs: bookIDs,
             mode: .full,
             label: "paper",
-            emptyMessage: "所有纸质书信息已完整，无需补全"
+            emptyMessage: "没有待批量补全的纸质书。已处理过的书可在编辑页单独重试。"
         )
     }
 
@@ -584,7 +577,7 @@ struct DataMaintenanceView: View {
             bookIDs: bookIDs,
             mode: .aiOnly,
             label: "ai",
-            emptyMessage: "所有未归档图书均无需 AI 补全"
+            emptyMessage: "没有待批量 AI 补全的图书。已处理过的书可在编辑页单独重试。"
         )
     }
 
@@ -600,8 +593,7 @@ struct DataMaintenanceView: View {
         emptyMessage: String
     ) async {
         guard !bookIDs.isEmpty else {
-            cleanResultMessage = emptyMessage
-            showingCleanResult = true
+            batch.completionMessage = emptyMessage
             return
         }
 
@@ -619,18 +611,11 @@ struct DataMaintenanceView: View {
             return cache
         }()
 
-        isBatchRunning = true
-        batchTotal = bookIDs.count
-        batchCurrent = 0
-        batchProgress = 0
-        batchStatusText = "正在批量补全..."
-        batchSummary = EnrichmentBatchSummary(totalCount: bookIDs.count)
+        batch.summary = EnrichmentBatchSummary(totalCount: bookIDs.count)
 
         let container = modelContext.container
         let totalCount = bookIDs.count
         let perBookSleepSeconds = EnrichmentBatchPolicy.interBookDelaySeconds(for: mode)
-
-        await BatchEnrichmentState.shared.start()
 
         // 启用电池监听以便 SystemMetrics.snapshot() 读取电量
         await MainActor.run { UIDevice.current.isBatteryMonitoringEnabled = true }
@@ -654,19 +639,30 @@ struct DataMaintenanceView: View {
         }
 
         let detachedTask = Task.detached(priority: .utility) {
-            let coordinator = EnrichmentCoordinator.live()
+            let coordinator = EnrichmentCoordinator.live(onProgress: { stage in
+                if !self.batch.isStopping { self.batch.statusText = stage }
+            })
             var summary = EnrichmentBatchSummary(totalCount: totalCount)
+            var stopReason: String?
 
             // 顺序处理；普通来源保留间隔，纯 AI 模式由远端请求本身控制节奏
             // 不并发——并发 + 多源 HTTP 会导致 modem/CPU 持续高峰，手机过热
             for (index, bookID) in bookIDs.enumerated() {
                 if Task.isCancelled { break }
 
-                guard let snapshot = EnrichmentBookPersistence.eligibleBatchSnapshot(
-                    for: bookID,
-                    mode: mode,
-                    in: container
-                ) else { continue }
+                let snapshot: EnrichmentBookSnapshot?
+                do {
+                    snapshot = try EnrichmentBookPersistence.eligibleBatchSnapshot(for: bookID, mode: mode, in: container)
+                    if snapshot == nil { summary.recordSkipped() }
+                } catch {
+                    snapshot = nil
+                    summary.recordStorageFailure(reason: error.localizedDescription)
+                }
+                guard let snapshot else {
+                    let currentSummary = summary
+                    await MainActor.run { self.batch.summary = currentSummary }
+                    continue
+                }
                 let title = snapshot.draft.title
 
                 let primaryAuthor = snapshot.draft.author.trimmingCharacters(in: .whitespaces)
@@ -675,9 +671,9 @@ struct DataMaintenanceView: View {
                 if Task.isCancelled { break }
 
                 // 进度 UI（处理本本前显示当前书）
-                let displayIndex = summary.completedCount + 1
                 await MainActor.run {
-                    self.batchStatusText = "正在补全（\(title)）\(displayIndex)/\(totalCount)"
+                    self.batch.bookTitle = "《\(title)》"
+                    self.batch.statusText = "正在检查缺失资料…"
                 }
 
                 let tFill0 = CFAbsoluteTimeGetCurrent()
@@ -689,24 +685,24 @@ struct DataMaintenanceView: View {
                 let tFill1 = CFAbsoluteTimeGetCurrent()
                 AppLogger.perf("\(label)[\(index+1)/\(totalCount)] \(title) | enrich:\(Int((tFill1-tFill0)*1000))ms fields:\(outcome.changedFields.count)", category: "BatchEnrich")
 
-                guard let committedOutcome = try? EnrichmentBookPersistence.commitBatch(
-                    outcome,
-                    to: bookID,
-                    mode: mode,
-                    in: container
-                ) else { continue }
-
-                summary.record(committedOutcome)
-                let currentSummary = summary
-                await MainActor.run {
-                    self.batchSummary = currentSummary
-                    self.batchCurrent = currentSummary.completedCount
-                    self.batchProgress = Double(currentSummary.completedCount) / Double(totalCount)
+                do {
+                    if let committed = try EnrichmentBookPersistence.commitBatch(outcome, to: bookID, mode: mode, in: container) {
+                        summary.record(committed)
+                    } else {
+                        summary.recordSkipped(outcome)
+                    }
+                } catch {
+                    summary.recordStorageFailure(outcome, reason: error.localizedDescription)
                 }
+                let currentSummary = summary
+                await MainActor.run { self.batch.summary = currentSummary }
 
-                if Task.isCancelled
-                    || committedOutcome.termination == .cancelled
-                    || AIEnrichmentAttemptPolicy.shouldStopBatch(for: committedOutcome.aiStatus) {
+                if Task.isCancelled || outcome.termination == .cancelled {
+                    stopReason = "批量补全已停止"
+                    break
+                }
+                if AIEnrichmentAttemptPolicy.shouldStopBatch(for: outcome.aiStatus) {
+                    stopReason = "AI 查询中断，批量补全已停止"
                     break
                 }
 
@@ -716,12 +712,11 @@ struct DataMaintenanceView: View {
                 }
             }
 
-            let cancelled = Task.isCancelled
-            return (summary, cancelled)
+            return (summary, Task.isCancelled ? "批量补全已停止" : stopReason)
         }
 
         // 当外层 task 被取消（用户点停止）时，把取消传播到 detached task
-        let (summary, wasCancelled) = await EnrichmentBackgroundExecution().run(
+        let (summary, stopReason) = await EnrichmentBackgroundExecution().run(
             named: mode == .aiOnly ? "批量 AI 智能补全" : "批量补全图书信息"
         ) {
             await withTaskCancellationHandler {
@@ -735,19 +730,8 @@ struct DataMaintenanceView: View {
         metricsTask.cancel()
         NotificationCenter.default.removeObserver(thermalObserver)
 
-        await BatchEnrichmentState.shared.stop()
-
-        isBatchRunning = false
-        batchTask = nil
-        batchCancelled = false
-        batchSummary = summary
-
-        if wasCancelled {
-            cleanResultMessage = "已停止。已处理 \(summary.completedCount)/\(totalCount) 本；\(summary.message)"
-        } else {
-            cleanResultMessage = "完成！\(summary.message)"
-        }
-        showingCleanResult = true
+        batch.summary = summary
+        batch.completionMessage = (stopReason ?? "批量补全结束") + "\n" + summary.message
     }
 
 }

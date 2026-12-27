@@ -20,11 +20,11 @@ description: 为《私人图书馆》的藏书批量生成或补写「AI介绍�
    `original.sqlite` 留作最终比对的基准。
 2. **动手前先 `archive`**。一次性迁移只跑一次，跑错没有第二次机会。
 3. **`checkpoint` 不能省**。库是 WAL 模式，写完不 checkpoint 就会留下 `-wal` 边车；
-   App 的 `restoreBackup` 只复制主文件 + 可选边车，用户只传主文件时改动会**静默丢失**。
+   离线生成的 SQLite 成品必须包含最新提交。新式归档另有外置封面，交付整库时需一并保留。
 4. **只碰 `ZBOOKINTRODUCTION` 一列**。`ZBOOKDESCRIPTION`（豆瓣书籍简介）和
    `ZAUTHORDESCRIPTION`（作者简介）是生成用的**原料**，是不同的字段，不许动。
    `verify` 会逐行比对来证明这一点。
-5. **按 `Z_PK` 写回，不要按 ISBN 匹配**。库里套书各卷共用 ISBN（张居正、曾国藩、余罪都是），
+5. **核对书库及书目身份后按 `Z_PK` 整批写回**。库里套书各卷共用 ISBN（张居正、曾国藩、余罪都是），
    按 ISBN 回填会一条介绍写到多本书上 —— v0.64 就出现过 2853 条写了 2854 本。
 
 ## 完整流程
@@ -32,9 +32,21 @@ description: 为《私人图书馆》的藏书批量生成或补写「AI介绍�
 ```bash
 cd <repo>
 BACKUP="/path/to/PersonalLibrary_YYYYMMDD_HHMMSS.plbackup"
-mkdir -p /tmp/pl-ai-intro/{in,out,archive}
-cp "$BACKUP" /tmp/pl-ai-intro/work.sqlite      # 要改的副本
-cp "$BACKUP" /tmp/pl-ai-intro/original.sqlite  # 比对基准
+# 使用新建的私有目录，防止混用旧批次。BACKUP 请填写绝对路径。
+set -e
+JOB_PARENT="${PL_AI_INTRO_WORKDIR:-${TMPDIR:-/tmp}}"
+mkdir -p "$JOB_PARENT"
+export PL_AI_INTRO_WORKDIR="$(mktemp -d "$JOB_PARENT/pl-ai-intro.XXXXXXXX")"
+JOB="$PL_AI_INTRO_WORKDIR"
+mkdir -p "$JOB"/{in,out,archive,source}
+if unzip -Z1 "$BACKUP" 'Library-v1/PersonalLibrary.store' >/dev/null 2>&1; then
+    unzip -p "$BACKUP" 'Library-v1/PersonalLibrary.store' > "$JOB/source/source.sqlite"
+else
+    cp "$BACKUP" "$JOB/source/source.sqlite"
+    if [ -f "$BACKUP-wal" ]; then cp "$BACKUP-wal" "$JOB/source/source.sqlite-wal"; fi
+fi
+(cd "$JOB/source" && sqlite3 source.sqlite '.backup ../original.sqlite')
+cp "$JOB/original.sqlite" "$JOB/work.sqlite"
 
 python3 tools/ai_intro/pipeline.py archive          # 1. 存档现有介绍
 python3 tools/ai_intro/pipeline.py clear            # 2. 清空字段（全量重写才需要）
@@ -47,8 +59,21 @@ python3 tools/ai_intro/pipeline.py merge            # 5. 收集校验 → merged
 python3 tools/ai_intro/pipeline.py write-db         # 6. 按 Z_PK 写回
 python3 tools/ai_intro/pipeline.py checkpoint       # 7. WAL 并回主文件 + 清边车
 python3 tools/ai_intro/pipeline.py verify           # 8. 证明只有 AI介绍 变了
-python3 tools/ai_intro/pipeline.py export-xlsx --out /tmp/pl-ai-intro/AI介绍.xlsx
+python3 tools/ai_intro/pipeline.py export-xlsx --out "$JOB/AI介绍.xlsx"
 python3 tools/ai_intro/pipeline.py publish <文件...> --dest "<iCloud 目录>"
+```
+
+新版 App 的 `.plbackup` 是无压缩的 `Library-v1` 归档。若要交付可整库恢复的成品，在 `checkpoint` 和 `verify` 通过后复制原归档，只替换库文件，以保留原归档里的封面。旧式 SQLite 单文件备份可以直接交付已校验的工作副本。
+
+```bash
+if unzip -Z1 "$BACKUP" 'Library-v1/PersonalLibrary.store' >/dev/null 2>&1; then
+    mkdir -p "$JOB/output/Library-v1"
+    cp "$JOB/work.sqlite" "$JOB/output/Library-v1/PersonalLibrary.store"
+    cp "$BACKUP" "$JOB/完成.plbackup"
+    (cd "$JOB/output" && zip -q -0 "$JOB/完成.plbackup" Library-v1/PersonalLibrary.store)
+else
+    cp "$JOB/work.sqlite" "$JOB/完成.plbackup"
+fi
 ```
 
 第 5 步之后必看 `merge_report.json`：`rejected` 非空就把那些批次的 `out/` 删掉重跑，

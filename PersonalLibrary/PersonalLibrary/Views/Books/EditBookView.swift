@@ -40,6 +40,11 @@ struct EditBookView: View {
 
     // 封面
     @State private var coverData: Data?
+    @State private var coverWasEdited = false
+    @State private var automaticCoverSource: BookCoverSnapshot?
+    @State private var coverRevision = 0
+    @State private var photoTask: Task<Void, Never>?
+    @State private var saveTask: Task<Void, Never>?
     @State private var showCamera = false
     @State private var showWebSearch = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -49,12 +54,13 @@ struct EditBookView: View {
     // 智能补全
     @State private var isAutoFilling = false
     @State private var autoFillMessage: String = ""
-    @State private var showFillResult = false
-    @State private var fillResult: EnrichmentOutcome?
+    @State private var fillResult: EnrichmentFormResult?
+    @State private var pendingFacts: EnrichmentOutcome?
     @State private var autoFillTask: Task<Void, Never>?
     @State private var aiAvailability = AIConfigAvailability.shared
     @State private var enrichmentCommitMarkers = EnrichmentManualCommitMarkers()
-    @State private var hasLoadedBookData = false
+    @State private var originalValues: EditBookValues?
+    @State private var saveError: String?
 
     var body: some View {
         NavigationStack {
@@ -73,19 +79,27 @@ struct EditBookView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
                         autoFillTask?.cancel()
+                        saveTask?.cancel()
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { saveChanges() }
+                    Button("保存") { saveTask = Task { await saveChanges() } }
                         .disabled(
                             title.trimmingCharacters(in: .whitespaces).isEmpty
-                            || isAutoFilling
+                            || isAutoFilling || saveTask != nil
                         )
                 }
             }
-            .interactiveDismissDisabled(isAutoFilling)
+            .interactiveDismissDisabled(isAutoFilling || saveTask != nil)
+            .alert("未能保存修改", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+                Button("知道了") { saveError = nil }
+            } message: { Text(saveError ?? "") }
+            .onBookCoverChange(book) { if !coverWasEdited { coverRevision += 1 } }
+            .task(id: coverRevision) { await loadCover() }
             .onDisappear {
+                photoTask?.cancel()
+                saveTask?.cancel()
                 if EnrichmentTaskLifecyclePolicy.shouldCancelOnDisappear(
                     isSceneActive: scenePhase == .active
                 ) {
@@ -93,15 +107,12 @@ struct EditBookView: View {
                 }
             }
             .onAppear {
-                if !hasLoadedBookData {
-                    loadBookData()
-                    hasLoadedBookData = true
-                }
+                if originalValues == nil { loadBookData() }
                 aiAvailability.refresh()
             }
             .sheet(isPresented: $showWebSearch) {
                 CoverWebSearchView(bookTitle: title, bookAuthor: author) { imageData in
-                    coverData = imageData  // 已在搜索页内部裁剪+压缩（§4.1）
+                    selectCover(imageData)
                 }
             }
             .fullScreenCover(item: $cropTarget) { target in
@@ -147,15 +158,17 @@ struct EditBookView: View {
                                 .font(.caption)
                         }
                         .onChange(of: selectedPhotoItem) { _, newItem in
-                            Task {
-                                if let data = try? await newItem?.loadTransferable(type: Data.self) {
-                                    presentCrop(data)
-                                }
+                            photoTask?.cancel()
+                            photoTask = Task {
+                                guard let data = try? await newItem?.loadTransferable(type: Data.self),
+                                      !Task.isCancelled, selectedPhotoItem == newItem else { return }
+                                presentCrop(data)
                             }
                         }
 
                         // 相机
                         Button {
+                            photoTask?.cancel()
                             showCamera = true
                         } label: {
                             Label("拍照", systemImage: "camera")
@@ -164,6 +177,7 @@ struct EditBookView: View {
 
                         // 网络搜索
                         Button {
+                            photoTask?.cancel()
                             showWebSearch = true
                         } label: {
                             Label("搜索", systemImage: "magnifyingglass")
@@ -173,7 +187,7 @@ struct EditBookView: View {
                         // 清除
                         if coverData != nil {
                             Button(role: .destructive) {
-                                coverData = nil
+                                selectCover(nil)
                             } label: {
                                 Label("清除", systemImage: "xmark")
                                     .font(.caption)
@@ -365,7 +379,7 @@ struct EditBookView: View {
     /// 用限尺寸解码（≤maxCropPixel）防 pixel-bomb OOM；解码失败则直接压缩原图兜底（不丢数据）。
     private func presentCrop(_ data: Data?) {
         guard let data, let image = CoverCropGeometry.decodeForCropping(data) else {
-            if let data { coverData = CoverImageProcessor.thumbnailData(from: data) }
+            if let data { selectCover(CoverImageProcessor.thumbnailData(from: data)) }
             return
         }
         cropTarget = CropTarget(image: image)
@@ -374,7 +388,7 @@ struct EditBookView: View {
     /// 裁剪确定后，统一压成缩略图（§4.1）再落地为封面
     private func applyCroppedCover(_ image: UIImage) {
         guard let jpeg = image.jpegData(compressionQuality: 0.9) else { return }
-        coverData = CoverImageProcessor.thumbnailData(from: jpeg)
+        selectCover(CoverImageProcessor.thumbnailData(from: jpeg))
     }
 
     // MARK: - 数据加载与保存
@@ -398,177 +412,110 @@ struct EditBookView: View {
         notes = book.notes ?? ""
         selectedShelf = book.bookshelf
         selectedTags = Set((book.tags ?? []).map(\.name))
-        coverData = book.coverImageData
+        originalValues = editValues
+    }
 
-        // 如果没有有效封面数据（nil 或空 Data），先查内存缓存，再走网络
-        if coverData == nil || coverData!.isEmpty {
-            Task {
-                // 1. 内存缓存（列表已下载过的封面在这里）
-                let cacheKey = "\(book.title)|\(book.author)"
-                if let cached = CoverImageCache.shared.image(for: cacheKey),
-                   let data = cached.jpegData(compressionQuality: 0.85) {
-                    coverData = data
-                    return
-                }
+    private func selectCover(_ data: Data?) {
+        photoTask?.cancel()
+        coverWasEdited = true
+        automaticCoverSource = nil
+        coverRevision += 1
+        coverData = data
+    }
 
-                // 2. 完整网络 pipeline
-                let data = await CoverFetchService.shared.fetchCoverThrottled(
-                    coverImageURL: book.coverImageURL,
-                    isbn: book.isbn,
-                    doubanURL: book.doubanURL,
-                    title: book.title,
-                    author: book.author
-                )
-                if let data {
-                    coverData = data
-                }
-            }
+    private func loadCover() async {
+        guard !coverWasEdited else { return }
+        let snapshot = await BookCoverSnapshot.read(for: book)
+        guard !Task.isCancelled, !coverWasEdited else { return }
+        automaticCoverSource = nil
+        coverData = snapshot?.displayData
+        guard let snapshot else { return }
+        if coverData != nil {
+            if !snapshot.hasLocalCover { automaticCoverSource = snapshot }
+            return
         }
+        guard let data = await snapshot.download(for: book), !Task.isCancelled, !coverWasEdited else { return }
+        automaticCoverSource = snapshot
+        coverData = data
     }
 
     // MARK: - 智能补全
 
     private var smartFillSection: some View {
-        Section {
-            if isAutoFilling {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(autoFillMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("停止补全", role: .cancel) {
-                        autoFillTask?.cancel()
-                    }
-                }
-            } else {
-                Button {
-                    startSmartFill(mode: .full)
-                } label: {
-                    Label("智能补全缺失信息", systemImage: "wand.and.stars")
-                }
-                .disabled(!EnrichmentEntryPolicy.canStart(title: title, isbn: isbn))
-
-                Button {
-                    startSmartFill(mode: .aiOnly)
-                } label: {
-                    Label("AI智能补全", systemImage: "sparkles")
-                }
-                .disabled(
-                    !EnrichmentEntryPolicy.canStart(title: title, isbn: isbn)
-                    || !aiAvailability.isAvailable
-                )
-
-                if !aiAvailability.isAvailable {
-                    NavigationLink("配置 AI 智能补全") {
-                        AISettingsView()
-                    }
-                    .font(.caption)
-                }
-            }
-
-            if let result = fillResult {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Image(systemName: result.changedFields.isEmpty ? "info.circle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(result.changedFields.isEmpty ? .orange : .green)
-                        Text(result.changedFields.isEmpty ? "未找到可补全的信息" : "已补全 \(result.changedFields.count) 个字段")
-                            .font(.subheadline)
-                            .fontWeight(.medium)
-                    }
-
-                    ForEach(Array(result.sourceReports.enumerated()), id: \.offset) { _, report in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(statusColor(report.status))
-                                .frame(width: 6, height: 6)
-                            Text(report.source.rawValue)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(report.status.displayText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Circle().fill(statusColor(result.aiStatus)).frame(width: 6, height: 6)
-                        Text("AI").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(result.aiStatus.displayText).font(.caption).foregroundStyle(.secondary)
-                    }
-
-                    if !result.rejectionDetails.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label("未采用的 AI 字段", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            ForEach(result.rejectionDetails) { rejection in
-                                Text("\(rejection.fieldName)：\(rejection.reason)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
-                    if let total = result.tokenUsage.total {
-                        Text("本次 Token：\(total)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-        } header: {
-            Text("数据补全")
-        } footer: {
-            Text("普通补全按豆瓣 → 当当 → Goodreads → Open Library 查询，并在已配置时自动使用 AI 补齐；AI智能补全会跳过普通来源。")
-                .font(.caption2)
-        }
-    }
-
-    private func statusColor(_ status: LookupSourceStatus) -> Color {
-        switch status {
-        case .found: return .green
-        case .notFound: return .red
-        case .notAttempted, .noNewFields: return .gray
-        case .retryableFailure, .error: return .orange
-        case .fatalFailure, .validationRejected: return .red
-        case .cancelled: return .gray
-        }
+        EnrichmentFormSection(
+            canStart: EnrichmentEntryPolicy.canStart(title: title, isbn: isbn),
+            isAIAvailable: aiAvailability.isAvailable,
+            progress: isAutoFilling ? autoFillMessage : nil,
+            preview: pendingFacts.flatMap { EnrichmentFactsPreview($0, for: makeEnrichmentDraft(), pageText: totalPages) },
+            result: fillResult,
+            start: startSmartFill,
+            stop: { autoFillTask?.cancel() }
+        )
     }
 
     private func startSmartFill(mode: EnrichmentMode) {
+        guard autoFillTask == nil, EnrichmentEntryPolicy.canStart(title: title, isbn: isbn) else { return }
         autoFillTask = Task { await performSmartFill(mode: mode) }
     }
 
     private func performSmartFill(mode: EnrichmentMode) async {
         isAutoFilling = true
-        autoFillMessage = mode == .aiOnly ? "正在进行 AI 检索与调研..." : "正在查询数据源..."
+        autoFillMessage = "正在检查缺失资料…"
+        fillResult = nil
         defer {
             isAutoFilling = false
+            pendingFacts = nil
             autoFillTask = nil
         }
 
-        if mode == .full, let wereadId = book.wereadBookId, !wereadId.isEmpty {
-            await fillFromWeRead(bookId: wereadId)
+        let original = makeEnrichmentDraft()
+        let originalBookType = bookType
+        var weReadReport: WeReadFormReport?
+        if mode == .full, original.hasSameBookIdentity(as: BookDraft(book: book)),
+           let wereadId = book.wereadBookId, !wereadId.isEmpty {
+            weReadReport = await fillFromWeRead(bookId: wereadId, original: original)
         }
 
-        let draft = makeEnrichmentDraft()
+        let beforeLookup = makeEnrichmentDraft()
+        guard original.hasSameBookIdentity(as: beforeLookup) else {
+            fillResult = .identityChanged(current: beforeLookup, weRead: weReadReport)
+            return
+        }
+        let draft = beforeLookup.includingWeReadFormMetadata(weReadReport?.metadata, requestedFor: original)
         let outcome = await EnrichmentBackgroundExecution().run(
-            named: mode == .aiOnly ? "AI智能补全" : "智能补全缺失信息"
+            named: mode == .full ? "智能补全缺失信息" : "AI智能补全"
         ) {
-            await EnrichmentCoordinator.live().enrich(
+            let coordinator = EnrichmentCoordinator.live(
+                onVerifiedFacts: { pendingFacts = EnrichmentOutcome(originalDraft: beforeLookup, draft: $0) },
+                onProgress: { autoFillMessage = $0 }
+            )
+            return await coordinator.enrich(
                 draft,
                 mode: mode,
-                localAuthorDescription: findLocalAuthorDescription(for: author)
+                lookupLocalAuthorDescription: findLocalAuthorDescription(for:)
             )
         }
-        let appliedOutcome = outcome.rebased(on: makeEnrichmentDraft())
-        applyEnrichedDraft(appliedOutcome.draft)
-        enrichmentCommitMarkers.record(appliedOutcome, mode: mode)
-        fillResult = appliedOutcome
+        let current = makeEnrichmentDraft()
+        let withWeRead = current.includingWeReadFormMetadata(weReadReport?.metadata, requestedFor: original)
+        guard original.hasSameBookIdentity(as: current),
+              var appliedOutcome = withWeRead.applyingFormOutcome(outcome, pageText: totalPages) else {
+            fillResult = .identityChanged(current: current, weRead: weReadReport)
+            return
+        }
+        if Task.isCancelled { appliedOutcome.termination = .cancelled }
+        let weReadChanges = EnrichmentOutcome(originalDraft: current, draft: withWeRead).changedFields
+        weReadReport?.filledFields = EnrichmentField.allCases.filter(weReadChanges.contains).map(\.displayName)
+        if let newISBN = withWeRead.isbn, newISBN != isbn {
+            isbn = newISBN
+            weReadReport?.filledFields.append("ISBN")
+        }
+        if weReadReport?.metadata?.bookType == .audiobook, bookType == originalBookType, bookType != .audiobook {
+            bookType = .audiobook
+            weReadReport?.filledFields.append("书籍类型")
+        }
+        applyEnrichedDraft(EnrichmentOutcome(originalDraft: current, draft: appliedOutcome.draft))
+        enrichmentCommitMarkers.record(appliedOutcome, mode: mode, original: original)
+        fillResult = EnrichmentFormResult(outcome: outcome, applied: appliedOutcome, weRead: weReadReport, mode: mode)
     }
 
     private func makeEnrichmentDraft() -> BookDraft {
@@ -589,61 +536,73 @@ struct EditBookView: View {
         )
     }
 
-    private func applyEnrichedDraft(_ draft: BookDraft) {
-        title = draft.title
-        author = draft.author
-        translator = draft.translator ?? ""
-        publisher = draft.publisher ?? ""
-        publishDate = draft.publishDate
-        totalPages = draft.totalPages > 0 ? String(draft.totalPages) : ""
-        price = draft.price ?? ""
-        bookDescription = draft.bookDescription ?? ""
-        authorDescription = draft.authorDescription ?? ""
-        bookIntroduction = draft.aiIntroduction ?? ""
+    private func applyEnrichedDraft(_ outcome: EnrichmentOutcome) {
+        let draft = outcome.draft
+        for field in outcome.changedFields {
+            switch field {
+            case .title: title = draft.title
+            case .author: author = draft.author
+            case .translator: translator = draft.translator ?? ""
+            case .publisher: publisher = draft.publisher ?? ""
+            case .publishDate: publishDate = draft.publishDate
+            case .totalPages: totalPages = String(draft.totalPages)
+            case .price: price = draft.price ?? ""
+            case .bookDescription: bookDescription = draft.bookDescription ?? ""
+            case .authorDescription: authorDescription = draft.authorDescription ?? ""
+            case .aiIntroduction: bookIntroduction = draft.aiIntroduction ?? ""
+            }
+        }
     }
 
     /// 从微信读书 API 补全书籍信息 + 阅读时长（使用统一 enrichBook 方法）
-    private func fillFromWeRead(bookId: String) async {
+    private func fillFromWeRead(bookId: String, original: BookDraft) async -> WeReadFormReport {
+        var report = WeReadFormReport()
+        var changedReadingFields: [String] = []
+        func saveReadingChanges() {
+            do {
+                try modelContext.save()
+                report.savedReadingFields = changedReadingFields
+                report.saveIssue = nil
+            } catch {
+                report.saveIssue = "微信读书的同步信息保存失败。\(error.localizedDescription)"
+            }
+        }
         let mode = WeReadConnectionMode.current
         AppLogger.warning("fillFromWeRead START: bookId=\(bookId), mode=\(mode.rawValue)", category: "EditBook")
 
         let service: any WeReadDataSource = mode == .skill
             ? WeReadSkillProvider()
             : WeReadService()
+        let connection = service.authorizationGeneration
+        func canRead() -> Bool {
+            WeReadConnectionMode.current == mode && service.permitsReadingData(for: book, remoteID: bookId, connection: connection)
+        }
         let connected = await service.isConnected()
         AppLogger.warning("fillFromWeRead: connected=\(connected)", category: "EditBook")
         guard connected else {
             AppLogger.warning("fillFromWeRead: NOT connected, returning", category: "EditBook")
-            return
+            return report
         }
 
+        guard original.hasSameBookIdentity(as: makeEnrichmentDraft()) else { return report }
+        guard canRead() else {
+            report.detail = "此藏书与当前微信读书连接不匹配，已跳过阅读记录。"
+            return report
+        }
         autoFillMessage = "正在从微信读书补全..."
 
         // Step 1: enrichBook
         AppLogger.warning("fillFromWeRead: calling enrichBook...", category: "EditBook")
         do {
             let result = try await service.enrichBook(bookId: bookId)
+            guard canRead(), original.hasSameBookIdentity(as: makeEnrichmentDraft()) else { return report }
+            report.detail = result.isComplete
+                ? "已查询书目与阅读记录"
+                : "部分微信读书资料查询失败，已保留取得的资料，可再次补全。"
             AppLogger.warning("fillFromWeRead: enrichBook OK, isUserImported=\(String(describing: result.isUserImported)), publisher=\(result.publisher ?? "nil"), isbn=\(result.isbn ?? "nil")", category: "EditBook")
 
-            // 应用到表单字段（表单字段为 @State，不直接用 applyToBook）
-            if publisher.isEmpty, let p = result.publisher, !p.isEmpty {
-                publisher = p
-            }
-            if isbn.isEmpty, let i = result.isbn, !i.isEmpty {
-                isbn = i
-            }
-            if bookDescription.isEmpty, let d = result.intro, !d.isEmpty {
-                bookDescription = d
-            }
-            if price.isEmpty, let p = result.price, p > 0, p.isFinite {
-                price = "¥\(String(format: "%.2f", p))"
-            }
-            if publishDate == nil, let pt = result.publishTime, !pt.isEmpty {
-                publishDate = PublicationDateParser.parse(pt)
-            }
-            if let type = result.bookType, type == .audiobook, bookType != .audiobook {
-                bookType = .audiobook
-            }
+            // 查询期间仅暂存书目候选，等后续来源返回并核对表单身份后一起填入。
+            report.metadata = result
             // 用户导入标识：enrichBook 从 /book/info 获取
             if let imported = result.isUserImported, imported {
                 book.isWereadUserImported = true
@@ -652,13 +611,17 @@ struct EditBookView: View {
             // 阅读时长（有不同就更新，防止0值覆盖）
             if abs(result.readingHours - book.wereadReadingHours) > 0.001 && result.readingHours > 0 {
                 book.wereadReadingHours = result.readingHours
+                changedReadingFields.append("阅读时长")
             }
             // 阅读进度（有不同就更新，防止0值覆盖）
             if result.progress != book.wereadProgress && result.progress > 0 {
                 book.wereadProgress = result.progress
+                changedReadingFields.append("阅读进度")
             }
             // 开始阅读时间（真实值覆盖，估算值填空或更新已有估算）
             if let st = result.startedReadingTime {
+                let previousDate = book.startedReadingDate
+                let wasEstimated = book.isStartedReadingDateEstimated
                 if !result.isStartedReadingTimeEstimated {
                     book.startedReadingDate = st
                     book.isStartedReadingDateEstimated = false
@@ -666,26 +629,33 @@ struct EditBookView: View {
                     book.startedReadingDate = st
                     book.isStartedReadingDateEstimated = true
                 }
+                if previousDate != book.startedReadingDate || wasEstimated != book.isStartedReadingDateEstimated {
+                    changedReadingFields.append("开始阅读时间")
+                }
             }
             // 完成时间（有不同就覆盖）
             if let ft = result.finishedTime, book.finishedDate != ft {
                 book.finishedDate = ft
+                changedReadingFields.append("读完时间")
             }
-            // 标记已补全
-            book.wereadEnrichedDate = Date()
-            try? modelContext.save()
+            if result.isComplete { book.wereadEnrichedDate = Date() }
+            saveReadingChanges()
         } catch is CancellationError {
+            report.detail = "已停止查询"
             AppLogger.warning("fillFromWeRead: enrichBook CANCELLED (CancellationError)", category: "EditBook")
-            return
+            return report
         } catch {
+            report.detail = "查询失败。\(error.localizedDescription)"
             AppLogger.warning("fillFromWeRead: enrichBook FAILED: \(error)", category: "EditBook")
         }
+
+        guard canRead(), original.hasSameBookIdentity(as: makeEnrichmentDraft()) else { return report }
 
         // Step 2: 如果 enrichBook 没能确定用户导入状态，用 bookId 前缀判断
         // CB_ 前缀是微信读书用户导入书籍的固定标识
         if !book.isWereadUserImported && bookId.hasPrefix("CB_") {
             book.isWereadUserImported = true
-            try? modelContext.save()
+            saveReadingChanges()
             AppLogger.warning("fillFromWeRead: set isWereadUserImported=true from CB_ prefix", category: "EditBook")
         }
 
@@ -695,23 +665,28 @@ struct EditBookView: View {
             AppLogger.warning("fillFromWeRead: calling fetchAllBooks for type check...", category: "EditBook")
             do {
                 let allBooks = try await service.fetchAllBooks()
+                guard canRead(), original.hasSameBookIdentity(as: makeEnrichmentDraft()) else { return report }
                 AppLogger.warning("fillFromWeRead: fetchAllBooks returned \(allBooks.count) items", category: "EditBook")
                 if let item = allBooks.first(where: { $0.id == bookId }) {
                     AppLogger.warning("fillFromWeRead: found book in shelf, isUserImported=\(item.isUserImported)", category: "EditBook")
                     if item.isUserImported {
                         book.isWereadUserImported = true
-                        try? modelContext.save()
+                        saveReadingChanges()
                     }
                 } else {
+                    report.detail += "。书架中未查到该书"
                     AppLogger.warning("fillFromWeRead: book NOT found in shelf by id=\(bookId)", category: "EditBook")
                 }
             } catch is CancellationError {
+                report.detail += "。书架查询已停止"
                 AppLogger.warning("fillFromWeRead: fetchAllBooks CANCELLED", category: "EditBook")
             } catch {
+                report.detail += "。书架查询失败。\(error.localizedDescription)"
                 AppLogger.warning("fillFromWeRead: fetchAllBooks FAILED: \(error)", category: "EditBook")
             }
         }
         AppLogger.warning("fillFromWeRead END, isWereadUserImported=\(book.isWereadUserImported)", category: "EditBook")
+        return report
     }
 
     /// 从本地数据库查找同名作者的最详细简介
@@ -728,57 +703,135 @@ struct EditBookView: View {
         return bestDesc
     }
 
-    private func saveChanges() {
-        book.title = title.trimmingCharacters(in: .whitespaces)
-        book.author = author.trimmingCharacters(in: .whitespaces)
-        book.translator = translator.isEmpty ? nil : translator
-        book.publisher = publisher.isEmpty ? nil : publisher
-        book.isbn = isbn.isEmpty ? nil : isbn
-        book.price = price.isEmpty ? nil : price
-        book.totalPages = Int(totalPages) ?? 0
-        book.publishDate = publishDate
-        book.doubanURL = doubanURL.isEmpty ? nil : doubanURL
-        book.bookType = bookType
-        if book.status != status {
-            book.status = status
-            book.statusChangedDate = Date()
+    static func applyCoverChanges(to book: Book, data: Data?, edited: Bool,
+                                  preview: BookCoverSnapshot?, fresh: BookCoverSnapshot?) {
+        if edited {
+            let selected = data.map { CoverImageProcessor.thumbnailData(from: $0) }
+            if book.coverImageData != selected { book.coverImageData = selected }
+            return
         }
-        book.rating = rating > 0 ? rating : nil
-        book.bookIntroduction = bookIntroduction.isEmpty ? nil : bookIntroduction
-        book.bookDescription = bookDescription.isEmpty ? nil : bookDescription
-        book.authorDescription = authorDescription.isEmpty ? nil : authorDescription
-        book.notes = notes.isEmpty ? nil : notes
-        book.bookshelf = selectedShelf
-        let completedAt = Date()
-        if enrichmentCommitMarkers.shouldRecordMetadataCompletion {
-            book.lastEnrichmentDate = completedAt
-        }
-        if enrichmentCommitMarkers.shouldRecordAICompletion {
-            book.lastAIEnrichmentDate = completedAt
-        }
-        // 只在封面数据真正变化时写入，避免不必要的大 blob I/O；相册选的大图先压成缩略图
-        let newCover = coverData.map { CoverImageProcessor.thumbnailData(from: $0) }
-        if book.coverImageData != newCover {
-            book.coverImageData = newCover
-        }
+        // 普通的书目信息保存无需修改封面字段，其他 context 仍可独立更新它。
+        guard let preview, preview == fresh, preview.title == book.title, preview.author == book.author,
+              preview.isbn == book.isbn, preview.doubanURL == book.doubanURL,
+              preview.coverImageURL == book.coverImageURL, let data, data != book.coverImageData else { return }
+        book.coverImageData = data
+    }
 
-        if status == .finished && book.finishedDate == nil {
-            book.finishedDate = Date()
-        }
+    private var editValues: EditBookValues {
+        var draft = makeEnrichmentDraft()
+        draft.translator = translator.isEmpty ? nil : translator
+        draft.publisher = publisher.isEmpty ? nil : publisher
+        draft.isbn = isbn.isEmpty ? nil : isbn
+        draft.price = price.isEmpty ? nil : price
+        draft.bookDescription = bookDescription.isEmpty ? nil : bookDescription
+        draft.authorDescription = authorDescription.isEmpty ? nil : authorDescription
+        draft.aiIntroduction = bookIntroduction.isEmpty ? nil : bookIntroduction
+        draft.notes = notes.isEmpty ? nil : notes
+        return EditBookValues(draft: draft, doubanURL: doubanURL.isEmpty ? nil : doubanURL,
+                              bookType: bookType, status: status, shelfID: selectedShelf?.persistentModelID,
+                              tagNames: selectedTags)
+    }
 
-        // 更新标签（走 findOrCreateTag：新鲜 fetch + trim，避免 stale @Query 造重复）
-        var bookTags: [Tag] = []
-        for tagName in selectedTags {
-            if let tag = try? BookService.findOrCreateTag(name: tagName, modelContext: modelContext) {
-                bookTags.append(tag)
-            }
+    private func saveChanges() async {
+        defer { saveTask = nil }
+        guard let originalValues, !Task.isCancelled else { return }
+        do {
+            try editValues.save(changedFrom: originalValues, id: book.persistentModelID, in: modelContext,
+                                markers: enrichmentCommitMarkers.forDraft(makeEnrichmentDraft()), coverData: coverData,
+                                coverWasEdited: coverWasEdited, coverSource: automaticCoverSource)
+            dismiss()
+        } catch {
+            saveError = error.localizedDescription
         }
-        book.tags = bookTags
-
-        dismiss()
     }
 }
 
+
+/// 编辑页打开时和保存时的用户可编辑值，关系仅以标识跨 context 传递。
+struct EditBookValues {
+    var draft: BookDraft
+    var doubanURL: String?
+    var bookType: BookType
+    var status: ReadingStatus
+    var shelfID: PersistentIdentifier?
+    var tagNames: Set<String>
+
+    @MainActor
+    func save(changedFrom original: Self, id: PersistentIdentifier, in viewContext: ModelContext,
+              markers: EnrichmentManualCommitMarkers = .init(), coverData: Data? = nil,
+              coverWasEdited: Bool = false, coverSource: BookCoverSnapshot? = nil) throws {
+        let context = ModelContext(viewContext.container)
+        context.autosaveEnabled = false
+        var request = FetchDescriptor<Book>(predicate: #Predicate { $0.persistentModelID == id })
+        request.fetchLimit = 1
+        guard let book = try context.fetch(request).first else {
+            throw BookEditError.unavailable
+        }
+        guard original.draft.hasSameBookIdentity(as: BookDraft(book: book)) else {
+            throw BookEditError.identityChanged
+        }
+        let freshCover = coverSource.map { _ in BookCoverSnapshot(book) }
+        let before = original.draft
+        if draft.title != before.title { book.title = draft.title.trimmingCharacters(in: .whitespaces) }
+        if draft.author != before.author { book.author = draft.author.trimmingCharacters(in: .whitespaces) }
+        if draft.translator != before.translator { book.translator = draft.translator }
+        if draft.publisher != before.publisher { book.publisher = draft.publisher }
+        if draft.isbn != before.isbn { book.isbn = draft.isbn }
+        if draft.price != before.price { book.price = draft.price }
+        if draft.totalPages != before.totalPages { book.totalPages = draft.totalPages }
+        if draft.publishDate != before.publishDate { book.publishDate = draft.publishDate }
+        if draft.rating != before.rating { book.rating = draft.rating }
+        if draft.aiIntroduction != before.aiIntroduction { book.bookIntroduction = draft.aiIntroduction }
+        if draft.bookDescription != before.bookDescription { book.bookDescription = draft.bookDescription }
+        if draft.authorDescription != before.authorDescription { book.authorDescription = draft.authorDescription }
+        if draft.notes != before.notes { book.notes = draft.notes }
+        if doubanURL != original.doubanURL { book.doubanURL = doubanURL }
+        if bookType != original.bookType { book.bookType = bookType }
+        let now = Date()
+        if status != original.status && status != book.status {
+            book.status = status
+            book.statusChangedDate = now
+            if status == .finished && book.finishedDate == nil { book.finishedDate = now }
+        }
+        if shelfID != original.shelfID {
+            if let shelfID {
+                var shelves = FetchDescriptor<Bookshelf>(predicate: #Predicate { $0.persistentModelID == shelfID })
+                shelves.fetchLimit = 1
+                guard let shelf = try context.fetch(shelves).first else { throw BookEditError.shelfRemoved }
+                book.bookshelf = shelf
+            } else {
+                book.bookshelf = nil
+            }
+        }
+        if tagNames != original.tagNames {
+            let removed = original.tagNames.subtracting(tagNames)
+            var tags = (book.tags ?? []).filter { !removed.contains($0.name) }
+            let added = tagNames.subtracting(original.tagNames).subtracting(tags.map(\.name))
+            for name in added.sorted() {
+                tags.append(try BookService.findOrCreateTag(name: name, modelContext: context))
+            }
+            book.tags = tags
+        }
+        if markers.shouldRecordMetadataCompletion { book.lastEnrichmentDate = now }
+        if markers.shouldRecordAICompletion { book.lastAIEnrichmentDate = now }
+        EditBookView.applyCoverChanges(to: book, data: coverData, edited: coverWasEdited, preview: coverSource, fresh: freshCover)
+        try context.save()
+        // 详情页绑定的是原 context 中的对象；定向重取让本次修改立即可见。
+        _ = try? viewContext.fetch(request)
+    }
+}
+
+private enum BookEditError: LocalizedError {
+    case unavailable, identityChanged, shelfRemoved
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "这本书已删除。请返回书库查看。"
+        case .identityChanged: return "这本书的书名、作者或 ISBN 已发生更改。请重新打开图书，核对后再编辑。"
+        case .shelfRemoved: return "所选书架已删除，请重新选择书架。"
+        }
+    }
+}
 
 // MARK: - 带标签的输入行
 

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftData
 import Testing
 @testable import PersonalLibrary
@@ -102,6 +103,426 @@ struct WeReadAIEnrichmentTests {
         #expect(!WeReadEnrichmentPolicy.shouldDisplayTokenUsage(progress.tokenUsage))
     }
 
+    @Test("远端删除最后一条划线时清除同步内容并原样保留手记")
+    func deletingRemoteHighlightsPreservesNotes() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let book = Book(title: "旧书", author: "作者", bookType: .ebook)
+        book.wereadBookId = "legacy"
+        book.notes = "【微信读书划线】\n旧版备注和个人补记，不可自动拆分"
+        book.wereadHighlights = "远端旧划线"
+        book.wereadBookmarkCount = 1
+        book.wereadEnrichedDate = .now
+        context.insert(book)
+        try context.save()
+        let provider = MockWeReadDataSource()
+        await provider.setBooks([WeReadImportItem(id: "legacy", title: "旧书", author: "作者")])
+        await provider.setNotebookCounts(["legacy": 0])
+        let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        _ = await sync.sync(container: container, skipLockCheck: true)
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<Book>()).first)
+        #expect(saved.wereadHighlights == nil)
+        #expect(saved.wereadBookmarkCount == 0)
+        #expect(saved.notes == book.notes)
+    }
+
+    @Test("同步保持远端 ID 与载体的对应关系")
+    func syncKeepsDigitalEditionsSeparate() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let bound = Book(title: "同名书", author: "作者", isbn: "123", bookType: .ebook)
+        bound.wereadBookId = "previous"
+        context.insert(bound)
+        let audio = Book(title: "听书", author: "作者", isbn: "456", bookType: .audiobook)
+        context.insert(audio)
+        try context.save()
+
+        let provider = MockWeReadDataSource()
+        await provider.setBooks([
+            WeReadImportItem(id: "previous", title: "同名书", author: "作者", isbn: "123"),
+            WeReadImportItem(id: "differentID", title: "同名书", author: "作者", isbn: "123"),
+            WeReadImportItem(id: "textEdition", title: "听书", author: "作者", isbn: "456")
+        ])
+        let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        let result = await sync.sync(container: container, skipLockCheck: true)
+        let books = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(result.newBooksImported == 2)
+        #expect(books.first { $0.persistentModelID == bound.persistentModelID }?.wereadBookId == "previous")
+        #expect(books.first { $0.persistentModelID == audio.persistentModelID }?.wereadBookId == nil)
+        #expect(books.first { $0.wereadBookId == "textEdition" }?.bookType == .ebook)
+    }
+
+    @MainActor
+    @Test("手选导入按远端 ID 去重，独立导入同名的其他载体和远端版本")
+    func selectedImportKeepsDigitalEditionsSeparate() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let service = WeReadService()
+        let bound = Book(title: "旧名称", author: "作者", isbn: "123", bookType: .ebook)
+        bound.wereadBookId = "previous"
+        bound.wereadConnectionID = service.authorizationGeneration
+        context.insert(bound)
+        try context.save()
+        let items = [
+            WeReadImportItem(id: "previous", title: "已改名", author: "作者"),
+            WeReadImportItem(id: "audio", title: "旧名称", author: "作者", isbn: "123", bookType: .audiobook),
+            WeReadImportItem(id: "differentID", title: "旧名称", author: "作者", isbn: "123")
+        ]
+        let result = try await service.importBooks(items, modelContext: context)
+        let books = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(result.imported == 2)
+        #expect(result.skipped == 1)
+        #expect(books.filter { $0.wereadBookId == "previous" }.count == 1)
+        #expect(books.first { $0.wereadBookId == "audio" }?.bookType == .audiobook)
+        #expect(books.first { $0.wereadBookId == "differentID" }?.bookType == .ebook)
+    }
+
+    @Test("只有同一连接以前见过的书才能由完整书架归档")
+    func completeShelfArchivesAbsentBooks() async throws {
+        let container = try makeContainer()
+        let ctx = ModelContext(container)
+        let legacy = Book(title: "升级前的书", author: "作者", bookType: .ebook)
+        legacy.wereadBookId = "removed"
+        legacy.wereadHighlights = "旧读者的划线"
+        legacy.wereadProgress = 65
+        legacy.wereadEnrichedDate = .now
+        legacy.lastAIEnrichmentDate = .now
+        ctx.insert(legacy)
+        try ctx.save()
+        let empty = try WeReadShelfSnapshot(response: ["books": [], "albums": [], "bookCount": 0])
+        let a = UUID(), b = UUID()
+        let readerA = MockWeReadDataSource(generation: { a })
+        let readerB = MockWeReadDataSource(generation: { b })
+        for provider in [readerA, readerB] { await provider.setNotebookCounts([:]) }
+        let enricher = StatusBookEnricher(status: .notAttempted)
+        let syncA = WeReadSyncService(provider: readerA, enrichmentCoordinator: enricher)
+        let syncB = WeReadSyncService(provider: readerB, enrichmentCoordinator: enricher)
+
+        await readerA.setShelf(empty)
+        #expect(await syncA.sync(container: container, skipLockCheck: true).booksArchived == 0)
+        let present = try WeReadShelfSnapshot(response: [
+            "books": [["bookId": "removed", "title": "升级前的书"]], "albums": [], "bookCount": 1
+        ])
+        await readerA.setShelf(present)
+        #expect(await syncA.sync(container: container, skipLockCheck: true).newBooksImported == 1)
+        #expect(await syncA.sync(container: container, skipLockCheck: true).newBooksImported == 0)
+        await readerB.setShelf(empty)
+        #expect(await syncB.sync(container: container, skipLockCheck: true).booksArchived == 0)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<Book>()).first?.isArchived == false)
+        await readerA.setShelf(empty)
+        #expect(await syncA.sync(container: container, skipLockCheck: true).booksArchived == 1)
+        let saved = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(saved.count == 2)
+        let original = try #require(saved.first { $0.persistentModelID == legacy.persistentModelID })
+        #expect(!original.isArchived)
+        #expect(original.wereadConnectionID == nil)
+        #expect(original.wereadHighlights == "旧读者的划线")
+        #expect(original.wereadProgress == 65)
+        let imported = try #require(saved.first { $0.wereadConnectionID == a })
+        #expect(imported.isArchived)
+        #expect(imported.wereadHighlights == nil)
+    }
+
+    @MainActor
+    @Test("手选导入将归属未知的旧版记录保留给原读者")
+    func selectingLegacyBookLeavesPrivateRecordUntouched() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let legacy = Book(title: "同名书", author: "作者", bookType: .ebook)
+        legacy.wereadBookId = "shared"
+        legacy.wereadHighlights = "原读者的划线"
+        context.insert(legacy)
+        try context.save()
+
+        let current = UUID()
+        let reader = MockWeReadDataSource(generation: { current })
+        await reader.setBooks([WeReadImportItem(id: "shared", title: legacy.title, author: legacy.author, progress: 30)])
+        let action = WeReadImportSession(provider: reader, service: WeReadService())
+        let selected = try await action.loadBooks()
+        #expect(try await action.importBooks(selected, in: context).imported == 1)
+        #expect(try await action.importBooks(selected, in: context).skipped == 1)
+
+        let saved = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(saved.count == 2)
+        let original = try #require(saved.first { $0.wereadConnectionID == nil })
+        #expect(original.wereadHighlights == "原读者的划线")
+        let imported = try #require(saved.first { $0.wereadConnectionID == current })
+        #expect(imported.wereadProgress == 30)
+        #expect(imported.wereadHighlights == nil)
+    }
+
+    @Test("不同连接里同一平台书 ID 的进度、划线各自保存")
+    func sharedBookKeepsEachReadersData() async throws {
+        let container = try makeContainer()
+        let a = UUID(), b = UUID()
+        let readerA = MockWeReadDataSource(generation: { a })
+        let readerB = MockWeReadDataSource(generation: { b })
+        for (reader, progress, excerpt) in [(readerA, 20, "甲的摘录"), (readerB, 75, "乙的摘录")] {
+            await reader.setBooks([WeReadImportItem(id: "shared", title: "同一本书", author: "作者", progress: progress)])
+            await reader.setNotebookCounts(["shared": 1])
+            await reader.setBookmarks(["shared": [WeReadBookmark(bookmarkId: "mark", markText: excerpt,
+                                                                  chapterName: nil, createTime: nil)]])
+            let sync = WeReadSyncService(provider: reader, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+            _ = await sync.sync(container: container, skipLockCheck: true)
+        }
+        let books = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(books.count == 2)
+        #expect(books.first { $0.wereadProgress == 20 }?.wereadHighlights?.contains("甲的摘录") == true)
+        #expect(books.first { $0.wereadProgress == 75 }?.wereadHighlights?.contains("乙的摘录") == true)
+    }
+
+    @MainActor
+    @Test("手选导入按展示列表的来源连接去重，并保留其他账号同书")
+    func selectedImportsKeepTheirConnection() async throws {
+        let container = try makeContainer()
+        let a = UUID(), b = UUID()
+        let readers = [MockWeReadDataSource(generation: { a }), MockWeReadDataSource(generation: { b })]
+        for (index, reader) in readers.enumerated() {
+            let scope = WeReadImportSession(provider: reader, service: WeReadService())
+            await reader.setBooks([WeReadImportItem(id: "shared", title: "同一本书", author: "作者", progress: index + 1)])
+            let selected = try await scope.loadBooks()
+            let result = try await scope.importBooks(selected, in: ModelContext(container))
+            #expect(result.imported == 1)
+            #expect(try await scope.importBooks(selected, in: ModelContext(container)).skipped == 1)
+        }
+        let empty = try WeReadShelfSnapshot(response: ["books": [], "albums": [], "bookCount": 0])
+        await readers[1].setShelf(empty)
+        let sync = WeReadSyncService(provider: readers[1], enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        #expect(await sync.sync(container: container, skipLockCheck: true).booksArchived == 1)
+        let books = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(books.first { $0.wereadProgress == 1 }?.isArchived == false)
+        #expect(books.first { $0.wereadProgress == 2 }?.isArchived == true)
+    }
+
+    @Test("编辑单本阅读记录前后都核对书籍和连接归属")
+    func editingRequiresCurrentOwner() {
+        let a = UUID(), b = UUID()
+        let selected = OSAllocatedUnfairLock(initialState: a)
+        let reader = MockWeReadDataSource(generation: { selected.withLock { $0 } })
+        let book = Book(title: "同一本书", author: "作者", bookType: .ebook)
+        book.wereadBookId = "shared"
+        #expect(!reader.permitsReadingData(for: book, remoteID: "shared", connection: a))
+        book.wereadConnectionID = a
+        #expect(reader.permitsReadingData(for: book, remoteID: "shared", connection: a))
+        selected.withLock { $0 = b }
+        #expect(!reader.permitsReadingData(for: book, remoteID: "shared", connection: a))
+        #expect(!reader.permitsReadingData(for: book, remoteID: "shared", connection: b))
+    }
+
+    @Test("书架解析保留书籍和专辑，并识别缺字段、部分或畸形响应")
+    func shelfResponseEvidence() throws {
+        let books = [["bookId": "book", "title": "电子书", "finished": 1, "finishReadingTime": 1]] as [[String: Any]]
+        let albums = [["albumInfo": ["albumId": "audio", "name": "专辑"]]]
+        let complete: [String: Any] = ["books": books, "albums": albums, "bookCount": 1]
+        let shelf = try WeReadShelfSnapshot(response: complete)
+        #expect(shelf.isComplete)
+        #expect(shelf.items.map(\.id) == ["book", "audio"])
+        #expect(shelf.items.first?.isFinished == true)
+        #expect(shelf.items.last?.bookType == .audiobook)
+        for (key, value): (String, Any?) in [
+            ("books", nil), ("albums", nil), ("bookCount", nil), ("bookCount", 3), ("hasMore", 1),
+            ("full", 0), ("removed", ["obsolete"]), ("books", [["bookId": ""]]), ("albums", [["albumInfo": [:]]]),
+            ("albums", [["albumInfo": ["albumId": "book"]]])
+        ] {
+            var partial = complete
+            partial[key] = value
+            #expect(try !WeReadShelfSnapshot(response: partial).isComplete)
+        }
+        let wrongCount = try #require(JSONSerialization.jsonObject(with: Data(
+            #"{"books":[],"albums":[],"bookCount":false}"#.utf8
+        )) as? [String: Any])
+        #expect(try !WeReadShelfSnapshot(response: wrongCount).isComplete)
+        #expect(throws: WeReadError.self) { try WeReadShelfSnapshot(response: [:]) }
+    }
+
+    @Test("划线列表必须明确返回完整数组才可替换本地划线")
+    func malformedBookmarksCannotClearLocalHighlights() throws {
+        for json in [#"{}"#, #"{"updated":[{}]}"#, #"{"updated":[],"hasMore":1}"#] {
+            #expect(throws: (any Error).self) {
+                try JSONDecoder().decode(WeReadBookmarkListResponse.self, from: Data(json.utf8)).highlights
+            }
+        }
+        let empty = Data(#"{"updated":[]}"#.utf8)
+        #expect(try JSONDecoder().decode(WeReadBookmarkListResponse.self, from: empty).highlights.isEmpty)
+    }
+
+    @MainActor
+    @Test("手选导入保持自动同步偏好，并只写勾选的书")
+    func manualImportPreservesSyncPreference() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let previous = WeReadSyncService.autoSyncEnabled
+        defer { WeReadSyncService.autoSyncEnabled = previous }
+        WeReadSyncService.autoSyncEnabled = false
+        let provider = MockWeReadDataSource()
+        await provider.setConnected(false)
+        await provider.setBooks([
+            WeReadImportItem(id: "selected", title: "手选", author: "作者"),
+            WeReadImportItem(id: "unselected", title: "未选", author: "作者", isSelected: false)
+        ])
+        let action = WeReadImportSession(provider: provider, service: WeReadService())
+        let items = try await action.loadBooks()
+        let result = try await action.importBooks(items, in: context)
+        #expect(result.imported == 1)
+        #expect(!WeReadSyncService.autoSyncEnabled)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<Book>()).map(\.wereadBookId) == ["selected"])
+    }
+
+    @MainActor
+    @Test("自动和手选封面只写回本次新增、URL 未变且仍活动的图书", arguments: [false, true])
+    func coversStayWithNewActiveBooks(manual: Bool) async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let paper = Book(title: "同名", author: "作者", bookType: .paper, coverImageURL: "paper")
+        let old = Book(title: "早已存在", author: "作者", bookType: .ebook, coverImageURL: "old")
+        old.wereadBookId = "old"
+        old.wereadConnectionID = manual ? WeReadService().authorizationGeneration : nil
+        let archived = Book(title: "已归档", author: "作者", coverImageURL: "archived")
+        archived.isArchived = true
+        for book in [paper, old, archived] { context.insert(book) }
+        try context.save()
+
+        var items = [
+            WeReadImportItem(id: "new", title: "同名", author: "作者", cover: "new"),
+            WeReadImportItem(id: "old", title: "早已存在", author: "作者", cover: "old"),
+            WeReadImportItem(id: "changed", title: "更换地址", author: "作者", cover: "changed"),
+            WeReadImportItem(id: "archiving", title: "正在归档", author: "作者", cover: "archiving")
+        ]
+        let recorder = CoverDownloadRecorder()
+        let download: @Sendable (String) async -> Data? = { url in
+            await recorder.fetch(url, in: container)
+        }
+        if manual {
+            items.append(WeReadImportItem(id: "unselected", title: "未选", author: "作者", cover: "unselected", isSelected: false))
+            let result = try await WeReadService().importBooks(items, modelContext: context, coverDownloader: download)
+            await result.coverTask?.value
+        } else {
+            let provider = MockWeReadDataSource()
+            await provider.setBooks(items)
+            let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted), coverDownloader: download)
+            _ = await sync.sync(container: container, skipLockCheck: true)
+        }
+        let books = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(await recorder.urls.sorted() == ["archiving", "changed", "new"])
+        #expect(books.first { $0.wereadBookId == "new" }?.coverImageData == Data("new".utf8))
+        #expect(books.filter { $0.wereadBookId != "new" }.allSatisfy { $0.coverImageData == nil })
+        #expect(books.first { $0.wereadBookId == "changed" }?.coverImageURL == "replacement")
+        #expect(books.first { $0.wereadBookId == "archiving" }?.isArchived == true)
+    }
+
+    @Test("无划线计数的来源每轮最多检查八本历史书，并轮到上次遗漏的书")
+    func webBookmarkRefreshRotatesInBoundedBatches() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let provider = MockWeReadDataSource(usesBookmarkPolling: true)
+        let items = (0..<9).map { WeReadImportItem(id: "web\($0)", title: "书\($0)", author: "作者") }
+        for item in items {
+            let book = Book(title: item.title, author: item.author, bookType: .ebook)
+            book.wereadBookId = item.id
+            book.notes = "历史手记"
+            book.wereadEnrichedDate = .now
+            book.lastAIEnrichmentDate = .now
+            context.insert(book)
+        }
+        try context.save()
+        await provider.setBooks(items)
+        let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        _ = await sync.sync(container: container, skipLockCheck: true)
+        #expect(await provider.bookmarkCallCount == 8)
+        _ = await sync.sync(container: container, skipLockCheck: true)
+        #expect(await provider.bookmarkCallCount == 9)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<Book>()).allSatisfy { $0.notes == "历史手记" })
+    }
+
+    @Test("升级后计数未变也从来源重建独立划线字段")
+    func legacyHighlightsRefetchWithoutRewritingNotes() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let book = Book(title: "旧书", author: "作者", bookType: .ebook)
+        book.wereadBookId = "legacy"
+        book.wereadBookmarkCount = 1
+        book.notes = "旧版保留下来的原文"
+        book.wereadEnrichedDate = .now
+        book.lastAIEnrichmentDate = .now
+        context.insert(book)
+        try context.save()
+        let provider = MockWeReadDataSource()
+        await provider.setBooks([WeReadImportItem(id: "legacy", title: "旧书", author: "作者")])
+        await provider.setNotebookCounts(["legacy": 1])
+        await provider.setBookmarks(["legacy": [WeReadBookmark(bookmarkId: "x", markText: "来源原文", chapterName: nil, createTime: nil)]])
+        let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        _ = await sync.sync(container: container, skipLockCheck: true)
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<Book>()).first)
+        #expect(saved.wereadHighlights?.contains("来源原文") == true)
+        #expect(saved.notes == "旧版保留下来的原文")
+    }
+
+    @MainActor
+    @Test("账号更换后拒绝导入之前展示的勾选列表")
+    func accountChangeRejectsPreviouslyDisplayedSelection() async throws {
+        let container = try makeContainer()
+        let generation = OSAllocatedUnfairLock(initialState: UUID())
+        let provider = MockWeReadDataSource(generation: { generation.withLock { $0 } })
+        let action = WeReadImportSession(provider: provider, service: WeReadService())
+        await provider.setBooks([WeReadImportItem(id: "previous", title: "旧账号", author: "作者")])
+        let items = try await action.loadBooks()
+        generation.withLock { $0 = UUID() }
+        await #expect(throws: WeReadError.self) {
+            try await action.importBooks(items, in: ModelContext(container))
+        }
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<Book>()) == 0)
+    }
+
+    @Test("账号在请求期间更换后，不提交旧账号结果")
+    func accountChangeRejectsPendingMetadata() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let book = Book(title: "账号旧书", author: "作者", bookType: .ebook)
+        book.wereadBookId = "account"
+        let generation = OSAllocatedUnfairLock(initialState: UUID())
+        book.wereadConnectionID = generation.withLock { $0 }
+        context.insert(book)
+        try context.save()
+        let provider = MockWeReadDataSource(generation: { generation.withLock { $0 } })
+        let item = WeReadImportItem(id: "account", title: "账号旧书", author: "作者")
+        await provider.setBooks([item])
+        var metadata = WeReadEnrichResult()
+        metadata.publisher = "旧请求结果"
+        await provider.setEnrichResults(["account": metadata])
+        await provider.setEnrichHook { _ in generation.withLock { $0 = UUID() } }
+        let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        let result = await sync.sync(container: container, skipLockCheck: true)
+        let verification = ModelContext(container)
+        let saved = try #require(try verification.fetch(FetchDescriptor<Book>()).first)
+        #expect(result.error != nil)
+        #expect(try verification.fetch(FetchDescriptor<SyncHistoryRecord>()).first?.errorMessage == result.error)
+        #expect(saved.publisher == nil)
+        #expect(saved.wereadEnrichedDate == nil)
+        #expect(await provider.bookmarkCallCount == 0)
+    }
+
+    @Test("未经确认的书架列表可以更新进度，但缺失条目保留在本地")
+    func unknownShelfCoveragePreservesMissingBook() async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        for id in ["present", "missing"] {
+            let book = Book(title: id, author: "作者", bookType: .ebook)
+            book.wereadBookId = id
+            book.wereadEnrichedDate = .now
+            context.insert(book)
+        }
+        try context.save()
+        let provider = MockWeReadDataSource()
+        await provider.setBooks([WeReadImportItem(id: "present", title: "present", author: "作者", progress: 55)])
+        let sync = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        let result = await sync.sync(container: container, skipLockCheck: true)
+        let books = try ModelContext(container).fetch(FetchDescriptor<Book>())
+        #expect(result.error == nil)
+        #expect(books.first { $0.wereadBookId == "present" }?.wereadProgress == 55)
+        #expect(books.first { $0.wereadBookId == "missing" }?.isArchived == false)
+        #expect(result.booksArchived == 0)
+    }
+
     @Test("AI 致命失败不阻断当前图书的划线同步")
     func fatalAIFailureDoesNotStopBookmarkSync() async throws {
         let schema = Schema([
@@ -118,6 +539,7 @@ struct WeReadAIEnrichmentTests {
         let context = ModelContext(container)
         let book = Book(title: "需要划线的书", author: "作者", bookType: .ebook)
         book.wereadBookId = "wr_bookmark_after_ai_failure"
+        book.notes = "我的手记"
         book.wereadEnrichedDate = Date()
         context.insert(book)
         try context.save()
@@ -153,7 +575,8 @@ struct WeReadAIEnrichmentTests {
         let verified = try #require(
             try ModelContext(container).fetch(FetchDescriptor<Book>()).first
         )
-        #expect(verified.notes?.contains("AI 失败后仍应保存的划线") == true)
+        #expect(verified.notes == "我的手记")
+        #expect(verified.wereadHighlights?.contains("AI 失败后仍应保存的划线") == true)
         #expect(verified.lastAIEnrichmentDate == nil)
     }
 
@@ -245,19 +668,20 @@ struct WeReadAIEnrichmentTests {
     func notAttemptedAIDoesNotEraseRecordedTokens() async throws {
         let container = try makeContainer()
         let context = ModelContext(container)
-        for title in ["有 Token", "AI 未尝试"] {
+        let samples = [("wr_tokens", "有 Token"), ("wr_skipped", "AI 未尝试")]
+        for (id, title) in samples {
             let book = Book(title: title, author: "作者", bookType: .ebook)
-            book.wereadBookId = "wr_\(title)"
+            book.wereadBookId = id
             book.wereadEnrichedDate = Date()
             context.insert(book)
         }
         try context.save()
 
         let provider = MockWeReadDataSource()
-        await provider.setBooks(["有 Token", "AI 未尝试"].map {
-            WeReadImportItem(id: "wr_\($0)", title: $0, author: "作者")
+        await provider.setBooks(samples.map { id, title in
+            WeReadImportItem(id: id, title: title, author: "作者")
         })
-        await provider.setNotebookCounts(["wr_有 Token": 0, "wr_AI 未尝试": 0])
+        await provider.setNotebookCounts(["wr_tokens": 0, "wr_skipped": 0])
 
         let result = await WeReadSyncService(
             provider: provider,
@@ -304,6 +728,84 @@ struct WeReadAIEnrichmentTests {
         #expect(await enricher.modes == [.full])
         #expect(verified.publisher == "用户出版社")
         #expect(verified.bookIntroduction == "自动生成的 AI简介")
+    }
+
+    @Test("划线变化或微信元数据待重试时仍遵守已结束的 AI 任务", arguments: [false, true])
+    func terminalAIIsSkippedWhileReadingDataRefreshes(imported: Bool) async throws {
+        let container = try makeContainer()
+        let context = ModelContext(container)
+        let current = UUID()
+        let id = imported ? "CB_book" : "platform"
+        let book = Book(title: "书", author: "作者", bookType: .ebook)
+        book.wereadBookId = id
+        book.wereadConnectionID = current
+        book.wereadEnrichedDate = imported ? nil : .now
+        book.lastAIEnrichmentDate = .now
+        let lastAttempt = book.lastAIEnrichmentDate
+        context.insert(book)
+        try context.save()
+
+        let provider = MockWeReadDataSource(usesBookmarkPolling: true, generation: { current })
+        await provider.setBooks([WeReadImportItem(id: id, title: "书", author: "作者", isUserImported: imported)])
+        await provider.setBookmarks([id: [WeReadBookmark(bookmarkId: "1", markText: "新划线", chapterName: nil, createTime: nil)]])
+        let enricher = SuccessfulBookEnricher()
+        _ = await WeReadSyncService(provider: provider, enrichmentCoordinator: enricher)
+            .sync(container: container, skipLockCheck: true)
+        let saved = try #require(try ModelContext(container).fetch(FetchDescriptor<Book>()).first)
+        #expect(await provider.bookmarkCallCount == 1)
+        #expect(saved.wereadHighlights?.contains("新划线") == true)
+        #expect(await enricher.modes.isEmpty)
+        #expect(saved.lastAIEnrichmentDate == lastAttempt)
+        #expect(saved.bookIntroduction == nil)
+    }
+
+    @Test("微信详情和进度先失败、再部分成功，全部成功后才停止重试", arguments: WeReadConnectionMode.allCases)
+    func failedDetailsAreRetriedUntilComplete(mode: WeReadConnectionMode) async throws {
+        let container = try makeContainer()
+        let transport = WeReadMetadataHTTP()
+        let provider: any WeReadDataSource
+        switch mode {
+        case .web:
+            let web = WeReadService(httpClient: transport, session: CredentialStorageFixture().launch(key: KeychainService.wereadCookieKey))
+            try await web.setCookies("wr_vid=100; wr_skey=test")
+            provider = web
+        case .skill:
+            let skill = WeReadSkillProvider(httpClient: transport, session: CredentialStorageFixture().launch())
+            try await skill.setApiKey("wrk-test")
+            provider = skill
+        }
+        let service = WeReadSyncService(provider: provider, enrichmentCoordinator: StatusBookEnricher(status: .notAttempted))
+        func currentBook() throws -> Book {
+            try #require(try ModelContext(container).fetch(FetchDescriptor<Book>()).first)
+        }
+        let firstSync = await service.sync(container: container, skipLockCheck: true)
+        #expect(firstSync.booksEnriched == 0)
+        #expect(try currentBook().wereadEnrichedDate == nil)
+        #expect(try currentBook().publisher == nil)
+
+        await transport.allow("/book/info")
+        let partialSync = await service.sync(container: container, skipLockCheck: true)
+        #expect(partialSync.booksEnriched == 0)
+        #expect(try currentBook().publisher == "已查到的出版社")
+        #expect(try currentBook().wereadEnrichedDate == nil)
+
+        await transport.returnEmptyObject(for: "/book/getprogress")
+        #expect(await service.sync(container: container, skipLockCheck: true).booksEnriched == 0)
+        #expect(try currentBook().wereadEnrichedDate == nil)
+
+        await transport.allow("/book/getprogress")
+        await transport.returnEmptyObject(for: "/book/info")
+        #expect(await service.sync(container: container, skipLockCheck: true).booksEnriched == 0)
+        #expect(try currentBook().wereadEnrichedDate == nil)
+        #expect(try currentBook().startedReadingDate == Date(timeIntervalSince1970: 100))
+
+        await transport.allow("/book/info")
+        let completeSync = await service.sync(container: container, skipLockCheck: true)
+        #expect(completeSync.booksEnriched == 1)
+        #expect(try currentBook().wereadEnrichedDate != nil)
+        #expect(try currentBook().startedReadingDate == Date(timeIntervalSince1970: 100))
+        #expect(await service.sync(container: container, skipLockCheck: true).booksEnriched == 0)
+        #expect(await transport.detailRequests == 5)
     }
 
     @Test("已有 AI简介的微信书不再调用统一补全")
@@ -522,6 +1024,7 @@ struct WeReadAIEnrichmentTests {
         )
         #expect(verified.isArchived)
         #expect(verified.notes == nil)
+        #expect(verified.wereadHighlights == nil)
         #expect(verified.wereadBookmarkCount == 0)
     }
 
@@ -699,6 +1202,56 @@ struct WeReadAIEnrichmentTests {
             for: schema,
             configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
         )
+    }
+}
+
+/// Routes both provider formats to the same synthetic book and allows staged recovery of detail requests.
+private actor WeReadMetadataHTTP: HTTPDataClient {
+    private var failing = Set(["/book/info", "/book/getprogress"])
+    private var emptyObjects: Set<String> = []
+    private(set) var detailRequests = 0
+
+    func allow(_ path: String) {
+        failing.remove(path)
+        emptyObjects.remove(path)
+    }
+
+    func returnEmptyObject(for path: String) {
+        failing.remove(path)
+        emptyObjects.insert(path)
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = try #require(request.url)
+        var route = url.path.lowercased()
+        if route == "/api/agent/gateway", let body = request.httpBody {
+            let payload = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            route = try #require(payload["api_name"] as? String)
+        } else if route.hasPrefix("/web/") {
+            route.removeFirst(4)
+        }
+        let json: String
+        switch route {
+        case "/shelf/sync":
+            json = #"{"books":[{"bookId":"shared","title":"资料","author":"作者"}],"albums":[],"bookCount":1}"#
+        case "/book/info":
+            detailRequests += 1
+            json = #"{"bookId":"shared","publisher":"已查到的出版社"}"#
+        case "/book/getprogress":
+            json = #"{"book":{"startReadingTime":100}}"#
+        case "/book/bookmarklist":
+            json = #"{"updated":[]}"#
+        case "/user/notebooks":
+            json = #"{"books":[]}"#
+        case "/login/renewal":
+            json = "{}"
+        default:
+            throw URLError(.unsupportedURL)
+        }
+        let status = failing.contains(route) ? 503 : 200
+        let body = emptyObjects.contains(route) ? "{}" : json
+        return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: status,
+                                                             httpVersion: nil, headerFields: nil)))
     }
 }
 
@@ -1023,5 +1576,24 @@ private final class LockedProgressRecorder: @unchecked Sendable {
 
     func record(_ progress: WeReadSyncService.SyncProgress) {
         lock.withLock { storage.append(progress) }
+    }
+}
+
+private actor CoverDownloadRecorder {
+    private(set) var urls: [String] = []
+
+    func fetch(_ url: String, in container: ModelContainer) -> Data {
+        urls.append(url)
+        if url == "changed" || url == "archiving" {
+            let context = ModelContext(container)
+            if let book = try? context.fetch(FetchDescriptor<Book>(
+                predicate: #Predicate { $0.wereadBookId == url }
+            )).first {
+                if url == "changed" { book.coverImageURL = "replacement" }
+                if url == "archiving" { book.isArchived = true }
+                try? context.save()
+            }
+        }
+        return Data(url.utf8)
     }
 }

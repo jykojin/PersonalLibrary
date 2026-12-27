@@ -1,34 +1,78 @@
 import Foundation
 import Network
 
+enum AIEnrichmentStage: String, Sendable {
+    case facts = "核实书目"
+    case publication = "补查出版资料"
+    case introduction = "生成 AI 简介"
+}
+
+enum AIEnrichmentTimingLog {
+    static func attempt(_ stage: AIEnrichmentStage, number: Int) -> AppLogger.Message {
+        switch stage {
+        case .facts: "[核实书目 #\(count: number)]"
+        case .publication: "[补查出版资料 #\(count: number)]"
+        case .introduction: "[生成 AI 简介 #\(count: number)]"
+        }
+    }
+
+    static func elapsed(_ duration: Duration) -> AppLogger.Message {
+        "\(count: Int(duration / .milliseconds(1)))ms"
+    }
+
+    static func total(_ duration: Duration) -> AppLogger.Message {
+        "AI补全结束 总耗时=" + elapsed(duration)
+    }
+}
+
+enum AIEnrichmentRecovery: Equatable, Sendable {
+    case retry, retryContent, checkBookIdentity, checkConfiguration
+}
+
+struct AIEnrichmentIssue: Equatable, Sendable {
+    let stage: AIEnrichmentStage
+    let reason: String
+    var recovery: AIEnrichmentRecovery = .retry
+    var comparison: BookIdentityMatcher.Comparison?
+}
+
 struct AIEnrichmentOutcome: Sendable {
     let draft: BookDraft
     let status: LookupSourceStatus
     let evidence: [EnrichmentField: [URL]]
     let rejections: [EnrichmentField: String]
     let tokenUsage: AITokenUsage
+    var issues: [AIEnrichmentIssue] = []
 }
 
 protocol AIEnriching: Sendable {
     func enrich(draft: BookDraft, targets: Set<EnrichmentField>) async -> AIEnrichmentOutcome
 }
 
+typealias VerifiedBookFactsHandler = @MainActor @Sendable (BookDraft) -> Void
+
 struct AIEnrichmentService: AIEnriching, Sendable {
     private let client: any AICompletionClient
     private let config: AIConfig
     private let factTimeout: Duration
     private let introductionTimeout: Duration
+    private let onVerifiedFacts: VerifiedBookFactsHandler?
+    private let onProgress: EnrichmentProgressHandler?
 
     init(
         client: any AICompletionClient,
         config: AIConfig,
         factTimeout: Duration = .seconds(60),
-        introductionTimeout: Duration = .seconds(600)
+        introductionTimeout: Duration = .seconds(600),
+        onVerifiedFacts: VerifiedBookFactsHandler? = nil,
+        onProgress: EnrichmentProgressHandler? = nil
     ) {
         self.client = client
         self.config = config
         self.factTimeout = factTimeout
         self.introductionTimeout = introductionTimeout
+        self.onVerifiedFacts = onVerifiedFacts
+        self.onProgress = onProgress
     }
 
     func enrich(draft: BookDraft, targets: Set<EnrichmentField>) async -> AIEnrichmentOutcome {
@@ -47,28 +91,49 @@ struct AIEnrichmentService: AIEnriching, Sendable {
         var rejections: [EnrichmentField: String] = [:]
         var usage = AITokenUsage.accumulator
         var finalStatus: LookupSourceStatus = .notFound
+        var issues: [AIEnrichmentIssue] = []
+
+        func recordIssue(at stage: AIEnrichmentStage, recovery: AIEnrichmentRecovery, comparison: BookIdentityMatcher.Comparison?) {
+            switch finalStatus {
+            case .retryableFailure(let reason), .fatalFailure(let reason), .validationRejected(let reason), .error(let reason):
+                issues.append(AIEnrichmentIssue(stage: stage, reason: reason, recovery: recovery, comparison: comparison))
+            default:
+                break
+            }
+        }
+
+        func outcome() -> AIEnrichmentOutcome {
+            // Batch and sync consumers use the status; the form renders the same issues separately.
+            let detail = issues.map { "\($0.stage.rawValue)：\($0.reason)" }.joined(separator: "\n")
+            let status: LookupSourceStatus
+            switch finalStatus {
+            case .retryableFailure: status = .retryableFailure(detail)
+            case .fatalFailure: status = .fatalFailure(detail)
+            case .validationRejected: status = .validationRejected(detail)
+            case .error: status = .error(detail)
+            default: status = finalStatus
+            }
+            return AIEnrichmentOutcome(
+                draft: current, status: status, evidence: evidence, rejections: rejections, tokenUsage: usage, issues: issues
+            )
+        }
+
         let totalClock = ContinuousClock()
         let totalStart = totalClock.now
         AppLogger.info(
-            "AI补全开始《\(draft.title)》目标=\(targets.map(\.jsonKey).sorted())",
+            "AI补全开始 目标=\(targets.map(\.jsonKey).sorted())",
             category: "AIEnrichment"
         )
         defer {
-            let summary = "AI补全结束《\(draft.title)》总耗时=\(Self.seconds(totalClock.now - totalStart))s "
-                + "状态=\(finalStatus) 总tokens=\(usage.total.map(String.init) ?? "?")"
+            if !evidence.isEmpty {
+                AppLogger.info(AIResearchSourceValidator.verificationLog, category: "AIEnrichment")
+            }
+            let summary = AIEnrichmentTimingLog.total(totalClock.now - totalStart)
             switch finalStatus {
             case .found, .noNewFields, .notFound, .notAttempted:
                 AppLogger.info(summary, category: "AIEnrichment")
             case .validationRejected, .retryableFailure, .fatalFailure, .error, .cancelled:
                 AppLogger.warning(summary, category: "AIEnrichment")
-            }
-        }
-        defer {
-            if !evidence.isEmpty {
-                AppLogger.info(
-                    AIResearchSourceValidator.verificationDisclaimer,
-                    category: "AIEnrichment"
-                )
             }
         }
 
@@ -81,16 +146,24 @@ struct AIEnrichmentService: AIEnriching, Sendable {
             let outputTokenBudgets = [4_096, 8_192]
             var requestedFacts = factTargets
             var isPublicationFollowUp = false
+            var previousFailure: String?
+            var factStage = AIEnrichmentStage.facts
+            var recovery = AIEnrichmentRecovery.retry
+            var comparison: BookIdentityMatcher.Comparison?
+            var validatedFacts = false
             for (attempt, outputTokenBudget) in outputTokenBudgets.enumerated() {
+                factStage = isPublicationFollowUp ? .publication : .facts
+                recovery = .retry
+                validatedFacts = false
+                await onProgress?(isPublicationFollowUp ? "AI 正在补查出版资料…" : "AI 正在联网查找缺失的书目信息…")
                 do {
                     let remainingTimeout = factClock.now.duration(to: factDeadline)
                     guard remainingTimeout > .zero else {
                         throw AIEnrichmentTimeoutError.timedOut
                     }
                     let response = try await complete(
-                        stage: "事实检索 #\(attempt + 1)\(isPublicationFollowUp ? " 出版信息追问" : "") "
-                            + "字段=\(requestedFacts.map(\.jsonKey).sorted().joined(separator: ",")) "
-                            + "maxTokens=\(outputTokenBudget)",
+                        stage: factStage,
+                        attempt: attempt + 1,
                         request: AICompletionRequest(
                             messages: [
                                 AIChatMessage(
@@ -99,7 +172,9 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                                         for: current,
                                         targets: requestedFacts,
                                         isPublicationFollowUp: isPublicationFollowUp,
-                                        usesSearchReferences: config.supportsBailianSearchReferences
+                                        usesSearchReferences: config.supportsBailianSearchReferences,
+                                        usesStrictSchema: config.usesBailianMultimodalSearchReferences,
+                                        previousFailure: previousFailure
                                     )
                                 ),
                                 AIChatMessage(
@@ -111,7 +186,8 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                             maximumOutputTokens: outputTokenBudget,
                             enableThinking: false,
                             timeoutInterval: Self.timeInterval(from: remainingTimeout),
-                            requiresSearchReferences: config.supportsBailianSearchReferences
+                            requiresSearchReferences: config.supportsBailianSearchReferences,
+                            retrievalFields: requestedFacts
                         ),
                         timeout: remainingTimeout
                     )
@@ -120,6 +196,8 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     }
                     usage.add(response.usage)
                     if response.reachedOutputLimit {
+                        previousFailure = Self.outputLimitMessage
+                        recovery = .retryContent
                         finalStatus = .validationRejected(Self.outputLimitMessage)
                         if attempt + 1 < outputTokenBudgets.count {
                             continue
@@ -134,6 +212,12 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                         searchReferences: response.searchReferences
                     )
                     let merged = current.fillingMissingFields(from: validated.candidate, limitedTo: requestedFacts)
+                    validatedFacts = true
+                    if !validated.rejections.isEmpty {
+                        let reasons = Set(validated.rejections.values)
+                        let explanation = reasons.count == 1 ? reasons.first! : "未通过来源或格式核验"
+                        issues.append(AIEnrichmentIssue(stage: factStage, reason: "\(validated.rejections.count) 项资料\(explanation)", recovery: .retryContent))
+                    }
                     if merged != draft {
                         finalStatus = .found
                     } else if !validated.rejections.isEmpty || !rejections.isEmpty {
@@ -141,9 +225,11 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     } else {
                         finalStatus = .noNewFields
                     }
+                    let hasNewFacts = merged != current
                     current = merged
                     evidence.merge(validated.evidence) { _, new in new }
                     rejections.merge(validated.rejections) { _, new in new }
+                    if hasNewFacts { await onVerifiedFacts?(current) }
                     AppLogger.info(
                         "事实检索 #\(attempt + 1) 校验结果=\(finalStatus) "
                             + "已补=\(validated.evidence.keys.map(\.jsonKey).sorted()) "
@@ -161,50 +247,39 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     }
                     break
                 } catch let error as AIEnrichmentContractError {
-                    AppLogger.warning("事实检索 #\(attempt + 1) 响应未通过协议校验: \(error.localizedDescription)", category: "AIEnrichment")
-                    if error == .unsuccessfulStatus {
-                        finalStatus = .validationRejected(error.localizedDescription)
-                        if attempt + 1 < outputTokenBudgets.count {
-                            continue
-                        }
-                        break
+                    recovery = .retryContent
+                    let reason = error.localizedDescription
+                    let diagnostic: AppLogger.Message
+                    switch error {
+                    case .invalidJSON: diagnostic = " 书目回复 JSON 语法无效"
+                    case .invalidSchema: diagnostic = " 书目回复 JSON 结构无效"
+                    case .unsuccessfulStatus: diagnostic = " 未返回已核实的状态"
+                    case .identityMismatch: diagnostic = " 图书身份未匹配"
                     }
-                    finalStatus = .validationRejected(error.localizedDescription)
-                    if error.isIdentityMismatch {
+                    AppLogger.warning(AIEnrichmentTimingLog.attempt(factStage, number: attempt + 1) + diagnostic, category: "AIEnrichment")
+                    finalStatus = .validationRejected(reason)
+                    if case .identityMismatch(let detail) = error {
+                        comparison = detail
+                        recovery = .checkBookIdentity
                         // The full reason is in the status; fields only note why they were not used.
                         for field in requestedFacts where rejections[field] == nil {
                             rejections[field] = Self.identityRejectedFieldMessage
                         }
+                        break
                     }
-                    if error == .invalidJSON, attempt + 1 < outputTokenBudgets.count {
-                        continue
-                    }
-                    break
+                    previousFailure = reason
                 } catch {
                     usage.add(.unknown)
                     finalStatus = Self.status(for: error)
-                    if case .cancelled = finalStatus {
-                        return AIEnrichmentOutcome(
-                            draft: current,
-                            status: finalStatus,
-                            evidence: evidence,
-                            rejections: rejections,
-                            tokenUsage: usage
-                        )
-                    }
+                    recovery = Self.recovery(for: error)
                     break
                 }
             }
 
+            if !validatedFacts { recordIssue(at: factStage, recovery: recovery, comparison: comparison) }
             switch finalStatus {
             case .retryableFailure, .fatalFailure, .cancelled, .error:
-                return AIEnrichmentOutcome(
-                    draft: current,
-                    status: finalStatus,
-                    evidence: evidence,
-                    rejections: rejections,
-                    tokenUsage: usage
-                )
+                return outcome()
             case .notAttempted, .found, .noNewFields, .notFound, .validationRejected:
                 break
             }
@@ -215,11 +290,16 @@ struct AIEnrichmentService: AIEnriching, Sendable {
             let completionTokenBudgets = [12_288, 16_384]
             let thinkingBudget = 4_096
             var previousFailure: String?
+            var introductionAccepted = false
+            var recovery = AIEnrichmentRecovery.retry
+            var comparison: BookIdentityMatcher.Comparison?
             for (attempt, completionTokenBudget) in completionTokenBudgets.enumerated() {
+                rejections.removeValue(forKey: .aiIntroduction)
+                await onProgress?(attempt == 0 ? "AI 正在撰写简介，可能需要几分钟…" : "AI 正在根据核验结果重新撰写简介…")
                 do {
                     let response = try await complete(
-                        stage: "AI简介 #\(attempt + 1)\(previousFailure == nil ? "" : " 带失败原因重写") "
-                            + "maxTokens=\(completionTokenBudget) thinking=\(thinkingBudget)",
+                        stage: .introduction,
+                        attempt: attempt + 1,
                         request: AICompletionRequest(
                             messages: [
                                 AIChatMessage(
@@ -239,6 +319,7 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     )
                     usage.add(response.usage)
                     if response.reachedOutputLimit {
+                        recovery = .retryContent
                         previousFailure = Self.outputLimitMessage
                         rejections[.aiIntroduction] = Self.outputLimitMessage
                         finalStatus = .validationRejected(Self.outputLimitMessage)
@@ -259,9 +340,9 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     )
                     current = current.fillingMissingFields(from: candidate, limitedTo: [.aiIntroduction])
                     evidence[.aiIntroduction] = validated.sources
-                    rejections.removeValue(forKey: .aiIntroduction)
+                    introductionAccepted = true
                     AppLogger.info(
-                        "AI简介 #\(attempt + 1) 通过校验 正文字数=\(validated.text.count) 来源数=\(validated.sources.count)",
+                        "AI简介 #\(attempt + 1) 通过校验 正文字数=\(count: validated.text.count) 来源数=\(count: validated.sources.count)",
                         category: "AIEnrichment"
                     )
                     if case .validationRejected = factStatus {
@@ -271,59 +352,64 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                     }
                     break
                 } catch let error as AIIntroductionValidationError {
+                    recovery = .retryContent
+                    let reason = error.localizedDescription
+                    let diagnostic: AppLogger.Message = error == .missingBookTitle
+                        ? " 首段未匹配到已核验书名"
+                        : " 未通过校验: \(reason)"
                     AppLogger.warning(
-                        "AI简介 #\(attempt + 1) 未通过校验: \(error.localizedDescription)",
+                        AIEnrichmentTimingLog.attempt(.introduction, number: attempt + 1) + diagnostic,
                         category: "AIEnrichment"
                     )
-                    previousFailure = error.localizedDescription
-                    rejections[.aiIntroduction] = error.localizedDescription
-                    finalStatus = .validationRejected(error.localizedDescription)
+                    previousFailure = reason
+                    rejections[.aiIntroduction] = reason
+                    finalStatus = .validationRejected(reason)
+                    if case .identityMismatch(let detail) = error {
+                        comparison = detail
+                        recovery = .checkBookIdentity
+                    }
                     // The book identity is fixed input; a rewrite cannot repair it.
                     if error.isIdentityMismatch || attempt + 1 == completionTokenBudgets.count { break }
                 } catch {
                     usage.add(.unknown)
                     finalStatus = Self.status(for: error)
+                    recovery = Self.recovery(for: error)
                     break
                 }
             }
+            if !introductionAccepted { recordIssue(at: .introduction, recovery: recovery, comparison: comparison) }
         }
 
-        return AIEnrichmentOutcome(
-            draft: current,
-            status: finalStatus,
-            evidence: evidence,
-            rejections: rejections,
-            tokenUsage: usage
-        )
+        return outcome()
     }
 
     private func complete(
-        stage: String,
+        stage: AIEnrichmentStage,
+        attempt: Int,
         request: AICompletionRequest,
         timeout: Duration
     ) async throws -> AICompletionResponse {
+        try Task.checkCancellation()
         let clock = ContinuousClock()
         let start = clock.now
-        AppLogger.info("[\(stage)] 开始 model=\(config.model) timeout=\(Int(Self.timeInterval(from: timeout)))s", category: "AIEnrichment")
+        let label = AIEnrichmentTimingLog.attempt(stage, number: attempt)
+        AppLogger.info(label + " 开始", category: "AIEnrichment")
         do {
             let response = try await AIEnrichmentDeadline.run(timeout: timeout) {
                 try await client.complete(request: request, config: config)
             }
             AppLogger.info(
-                "[\(stage)] 完成 耗时=\(Self.seconds(clock.now - start))s finish=\(response.finishReason) "
-                    + "tokens in=\(response.usage.input.map(String.init) ?? "?") out=\(response.usage.output.map(String.init) ?? "?") "
-                    + "total=\(response.usage.total.map(String.init) ?? "?") 内容字数=\(response.content.count)",
+                label + " 完成 耗时=" + AIEnrichmentTimingLog.elapsed(clock.now - start),
                 category: "AIEnrichment"
             )
             return response
         } catch {
-            AppLogger.warning("[\(stage)] 失败 耗时=\(Self.seconds(clock.now - start))s error=\(error)", category: "AIEnrichment")
+            AppLogger.warning(
+                label + " 失败 耗时=" + AIEnrichmentTimingLog.elapsed(clock.now - start) + " 原因=\(Self.status(for: error).displayText)",
+                category: "AIEnrichment"
+            )
             throw error
         }
-    }
-
-    private static func seconds(_ duration: Duration) -> String {
-        String(format: "%.1f", timeInterval(from: duration))
     }
 
     private static func timeInterval(from duration: Duration) -> TimeInterval {
@@ -338,6 +424,18 @@ struct AIEnrichmentService: AIEnriching, Sendable {
     private static let outputLimitMessage = "AI 输出达到长度上限，返回内容不完整"
     private static let identityRejectedFieldMessage = "未采用：书籍身份核验未通过"
 
+    private static func recovery(for error: Error) -> AIEnrichmentRecovery {
+        if let client = error as? AIClientError {
+            switch client {
+            case .unauthorized, .forbidden, .searchUnsupported, .credentialDestinationMismatch, .modelUnavailable, .endpointUnavailable:
+                return .checkConfiguration
+            default: break
+            }
+        }
+        if let endpoint = error as? AIEndpointPolicyError, endpoint != .dnsResolutionFailed { return .checkConfiguration }
+        return .retry
+    }
+
     private static func status(for error: Error) -> LookupSourceStatus {
         if error is CancellationError { return .cancelled }
         if let error = error as? AIEnrichmentTimeoutError {
@@ -345,19 +443,21 @@ struct AIEnrichmentService: AIEnriching, Sendable {
         }
         if let error = error as? AIClientError {
             switch error {
-            case .unauthorized, .searchUnsupported, .credentialDestinationMismatch,
+            case .unauthorized, .forbidden, .searchUnsupported, .credentialDestinationMismatch,
                     .endpointUnavailable, .modelUnavailable:
                 return .fatalFailure(error.localizedDescription)
             case .server:
                 return .retryableFailure(error.localizedDescription)
             case .rateLimited:
                 return .fatalFailure(error.localizedDescription)
-            case .invalidResponse, .requestTooLarge, .responseTooLarge:
+            case .nonHTTPResponse, .emptyResponseBody, .invalidJSON, .incompatibleModelList, .incompatibleCompletion, .missingChoices,
+                 .providerReportedError, .emptyContent, .invalidSearchReferences, .nonpositiveReferenceIndex, .duplicateReferenceIndex,
+                 .unexpectedStatus, .requestTooLarge, .responseTooLarge:
                 return .validationRejected(error.localizedDescription)
             }
         }
         if let error = error as? URLError {
-            return .retryableFailure(error.localizedDescription)
+            return .retryableFailure(URLError(error.code).localizedDescription)
         }
         // The pinned AI transport surfaces Network.framework errors directly. Sockets dropped
         // when iOS suspends the app (ENOTCONN/ECONNABORTED) must not abort a whole batch;
@@ -375,7 +475,7 @@ struct AIEnrichmentService: AIEnriching, Sendable {
                 return .fatalFailure(error.localizedDescription)
             }
         }
-        return .fatalFailure(error.localizedDescription)
+        return .fatalFailure("请求未能完成，原因未知")
     }
 }
 

@@ -6,6 +6,10 @@ import SwiftData
 /// 支持导入/导出格式：序号, 书名, 作者, 译者, 出版社, 出版年份, ISBN, 定价, 总页数,
 /// 加入时间, 阅读状态, 读完时间, 所在书架, 标签, 图书简介, 作者简介, 备注, 豆瓣链接, ..., AI简介
 actor ExcelImportExportService {
+    let limits: WorkbookLimits
+
+    init(limits: WorkbookLimits = WorkbookLimits()) { self.limits = limits }
+
 
     // MARK: - Column Mapping
 
@@ -18,7 +22,7 @@ actor ExcelImportExportService {
         "微信读书ID", "微信读书进度", "微信读书阅读时长",
         "开始阅读日期", "状态变更时间",
         "用户导入书", "开始日期为估算",
-        "AI简介"
+        "AI简介", "微信读书划线"
     ]
 
     /// 历史导出曾使用「AI介绍」，更早使用「书籍介绍」；导入时继续兼容。
@@ -36,29 +40,20 @@ actor ExcelImportExportService {
         var errors: [String]
     }
 
-    /// 从 XLSX 文件导入书籍
-    func importBooks(from fileURL: URL, modelContext: ModelContext) throws -> ImportResult {
-        let didStartAccess = fileURL.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccess {
-                fileURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        guard let data = try? Data(contentsOf: fileURL) else {
-            throw ImportError.cannotAccessFile
-        }
-
-        return try importBooks(data: data, modelContext: modelContext)
+    /// 文件读取、解析和写入在服务自己的 context 内完成。
+    func importBooks(from fileURL: URL, container: ModelContainer) throws -> ImportResult {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        return try importBooks(from: fileURL, modelContext: context)
     }
 
-    /// 从 XLSX 数据导入书籍
-    func importBooks(data: Data, modelContext: ModelContext) throws -> ImportResult {
-        // 安全限制：最大 10MB，防止恶意超大文件耗尽内存
-        guard data.count <= 10_000_000 else {
-            throw ImportError.invalidFormat
-        }
+    nonisolated func importBooks(from fileURL: URL, modelContext: ModelContext) throws -> ImportResult {
+        try importBooks(data: limits.read(fileURL), modelContext: modelContext)
+    }
 
+    /// 调用方提供 context 时，同步在调用方的执行器操作它。
+    nonisolated func importBooks(data: Data, modelContext: ModelContext) throws -> ImportResult {
+        try limits.validate(data)
         let xlsxFile: XLSXFile
         do {
             xlsxFile = try XLSXFile(data: data)
@@ -131,25 +126,13 @@ actor ExcelImportExportService {
 
     /// 从 XLSX 文件里只提取「AI简介」列 + 匹配键，供 `BookIntroductionSeeder.backfill` 回填已有书籍。
     func parseIntroductionEntries(from fileURL: URL) throws -> [BookIntroductionSeeder.SeedEntry] {
-        let didStartAccess = fileURL.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccess {
-                fileURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        guard let data = try? Data(contentsOf: fileURL) else {
-            throw ImportError.cannotAccessFile
-        }
-        return try parseIntroductionEntries(data: data)
+        try parseIntroductionEntries(data: limits.read(fileURL))
     }
 
     /// 同上，直接吃 XLSX 数据。
     /// 只读 书名/作者/ISBN/微信读书ID/AI简介 五列；介绍为空或一个匹配键都没有的行直接跳过。
     func parseIntroductionEntries(data: Data) throws -> [BookIntroductionSeeder.SeedEntry] {
-        guard data.count <= 10_000_000 else {
-            throw ImportError.invalidFormat
-        }
+        try limits.validate(data)
 
         let xlsxFile: XLSXFile
         do {
@@ -208,7 +191,7 @@ actor ExcelImportExportService {
     // MARK: - Export
 
     /// 把一本书转换为已转义的字段数组（顺序与 `columnHeaders` 一致）。
-    private func makeFields(for book: Book, index: Int, dateFormatter: DateFormatter) -> [String] {
+    nonisolated private func makeFields(for book: Book, index: Int, dateFormatter: DateFormatter) -> [String] {
         let raw: [String] = [
             String(index + 1),                                         // 序号
             book.title,                                                // 书名
@@ -241,25 +224,39 @@ actor ExcelImportExportService {
             book.statusChangedDate.map { dateFormatter.string(from: $0) } ?? "",  // 状态变更时间
             book.isWereadUserImported ? "是" : "",                                // 用户导入书
             book.isStartedReadingDateEstimated ? "是" : "",                       // 开始日期为估算
-            book.bookIntroduction ?? ""                                          // 书籍介绍
+            book.bookIntroduction ?? "",                                         // 书籍介绍
+            book.wereadHighlights ?? ""                                          // 微信读书划线
         ]
         // 沿用原有字段处理（制表符替换、CSV 公式注入防护）
         return raw.map { escapeField($0) }
     }
 
     /// 导出所有书籍为 XLSX 数据（标准 Excel 格式，可被本服务的导入功能读回）
-    func exportBooks(books: [Book]) throws -> Data {
+    @MainActor
+    func exportBooks(books: [Book]) async throws -> Data {
+        // 导入预算包含表头，且按 Excel 使用的 UTF-16 单元计数。
+        guard books.count < limits.rows else { throw ExportError.limitExceeded }
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "yyyy-MM-dd HH:mm"
 
-        let rows = books.enumerated().map { index, book in
-            makeFields(for: book, index: index, dateFormatter: dateFormatter)
+        let rows = try books.enumerated().map { index, book in
+            let fields = makeFields(for: book, index: index, dateFormatter: dateFormatter)
+            guard fields.allSatisfy({ $0.utf16.count <= limits.cellCharacters }) else { throw ExportError.limitExceeded }
+            return fields
         }
 
+        return try await encodeExport(rows: rows)
+    }
+
+    private func encodeExport(rows: [[String]]) throws -> Data {
         // XLSX 写入隔离在 XLSXWriter（仅 import Objects2XLSX），避免与 CoreXLSX 的
         // Row/Cell 类型在本文件冲突。
         do {
-            return try XLSXWriter.write(headers: Self.columnHeaders, rows: rows, sheetName: "书单")
+            let data = try XLSXWriter.write(headers: Self.columnHeaders, rows: rows, sheetName: "书单")
+            try limits.validate(data)
+            return data
+        } catch ImportError.limitExceeded {
+            throw ExportError.limitExceeded
         } catch {
             AppLogger.error("XLSX 写入失败: \(error)", category: "ExcelExport")
             throw ExportError.encodingFailed
@@ -268,7 +265,7 @@ actor ExcelImportExportService {
 
     // MARK: - Private Helpers
 
-    private func buildColumnMap(headerRow: Row, sharedStrings: SharedStrings?) -> [String: Int] {
+    nonisolated private func buildColumnMap(headerRow: Row, sharedStrings: SharedStrings?) -> [String: Int] {
         var map: [String: Int] = [:]
         for cell in headerRow.cells {
             if let value = cellStringValue(cell, sharedStrings: sharedStrings) {
@@ -280,7 +277,7 @@ actor ExcelImportExportService {
         return map
     }
 
-    private func getCellValue(row: Row, columnIndex: Int, sharedStrings: SharedStrings?) -> String? {
+    nonisolated private func getCellValue(row: Row, columnIndex: Int, sharedStrings: SharedStrings?) -> String? {
         for cell in row.cells {
             let colRef = cell.reference.column
             if colRef.columnIndex == columnIndex {
@@ -294,7 +291,7 @@ actor ExcelImportExportService {
     }
 
     /// 获取 cell 的字符串值，支持 shared strings、inline strings 和直接值
-    private func cellStringValue(_ cell: Cell, sharedStrings: SharedStrings?) -> String? {
+    nonisolated private func cellStringValue(_ cell: Cell, sharedStrings: SharedStrings?) -> String? {
         // 如果有 shared strings 且 cell 类型是 shared string
         if let sharedStrings {
             if let value = cell.stringValue(sharedStrings) {
@@ -309,7 +306,7 @@ actor ExcelImportExportService {
         return cell.value
     }
 
-    private func parseBookFromRow(
+    nonisolated private func parseBookFromRow(
         row: Row,
         columnMap: [String: Int],
         sharedStrings: SharedStrings?,
@@ -366,6 +363,9 @@ actor ExcelImportExportService {
         book.notes = notes
         book.bookIntroduction = bookIntro
 
+        book.wereadHighlights = columnMap["微信读书划线"].flatMap {
+            getCellValue(row: row, columnIndex: $0, sharedStrings: sharedStrings)
+        }
         // 书籍类型
         if let typeStr = columnMap["书籍类型"].flatMap({ getCellValue(row: row, columnIndex: $0, sharedStrings: sharedStrings) }) {
             book.bookType = BookType.allCases.first(where: { $0.rawValue == typeStr }) ?? .paper
@@ -481,7 +481,7 @@ actor ExcelImportExportService {
         return book
     }
 
-    private func parseDateTime(_ str: String) -> Date? {
+    nonisolated private func parseDateTime(_ str: String) -> Date? {
         let formatter = DateFormatter()
         for format in ["yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd", "yyyy/MM/dd"] {
             formatter.dateFormat = format
@@ -492,7 +492,7 @@ actor ExcelImportExportService {
         return nil
     }
 
-    private func mapStatusFromImport(_ str: String) -> ReadingStatus {
+    nonisolated private func mapStatusFromImport(_ str: String) -> ReadingStatus {
         switch str {
         case "读过", "已读": return .finished
         case "在读", "正在读": return .reading
@@ -503,7 +503,7 @@ actor ExcelImportExportService {
         }
     }
 
-    private func mapStatusToExport(_ status: ReadingStatus) -> String {
+    nonisolated private func mapStatusToExport(_ status: ReadingStatus) -> String {
         switch status {
         case .idle: return "闲置"
         case .reading: return "正在读"
@@ -513,7 +513,7 @@ actor ExcelImportExportService {
         }
     }
 
-    private func formatPublishDate(_ date: Date?) -> String {
+    nonisolated private func formatPublishDate(_ date: Date?) -> String {
         guard let date else { return "" }
         let calendar = Calendar.current
         let year = calendar.component(.year, from: date)
@@ -521,7 +521,7 @@ actor ExcelImportExportService {
     }
 
     /// 根据 ISBN 生成封面 URL
-    private func coverURL(isbn: String?, doubanURL: String?) -> String? {
+    nonisolated private func coverURL(isbn: String?, doubanURL: String?) -> String? {
         // 使用 ISBN 通过 Open Library 获取封面（国际通用）
         if let isbn, !isbn.isEmpty {
             let cleanISBN = isbn.replacingOccurrences(of: "[^0-9Xx]", with: "", options: .regularExpression)
@@ -533,7 +533,7 @@ actor ExcelImportExportService {
     }
 
     /// 分割多值字段（支持 ；; / 作为分隔符）
-    private func splitMultiValue(_ str: String) -> [String] {
+    nonisolated private func splitMultiValue(_ str: String) -> [String] {
         // 支持中文分号、英文分号、斜杠、中文逗号、英文逗号作为分隔符
         let separators = CharacterSet(charactersIn: "；;/，,")
         return str.components(separatedBy: separators)
@@ -541,7 +541,7 @@ actor ExcelImportExportService {
             .filter { !$0.isEmpty }
     }
 
-    private func escapeField(_ field: String) -> String {
+    nonisolated private func escapeField(_ field: String) -> String {
         Self.csvSafeField(field)
     }
 
@@ -560,6 +560,7 @@ actor ExcelImportExportService {
 
 enum ImportError: Error, LocalizedError {
     case cannotAccessFile
+    case limitExceeded
     case invalidFormat
     case noWorksheet
     case noData
@@ -567,6 +568,7 @@ enum ImportError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .cannotAccessFile: return "无法访问文件"
+        case .limitExceeded: return "书单超过导入上限，请将工作簿拆分后重试。"
         case .invalidFormat: return "文件格式无效"
         case .noWorksheet: return "未找到工作表"
         case .noData: return "文件中没有数据"
@@ -576,10 +578,12 @@ enum ImportError: Error, LocalizedError {
 
 enum ExportError: Error, LocalizedError {
     case encodingFailed
+    case limitExceeded
 
     var errorDescription: String? {
         switch self {
         case .encodingFailed: return "数据编码失败"
+        case .limitExceeded: return "书单超过可完整导回的 Excel 上限。请使用整库备份保留所有数据。"
         }
     }
 }

@@ -6,6 +6,23 @@ enum BookIdentityMatcher {
         case explicitSubtitleWithISBN
     }
 
+    enum Mismatch: String, Sendable {
+        case isbn = "ISBN 不一致"
+        case unverifiedISBN = "缺少可核验的 ISBN"
+        case title = "书名不一致"
+        case author = "作者不一致"
+        case titleAndAuthor = "书名和作者均不一致"
+    }
+
+    struct Comparison: Equatable, Sendable, CustomStringConvertible {
+        let kind: Mismatch
+        let current: String
+        let candidate: String
+
+        // Display values belong only in the local, expanded query details.
+        var description: String { kind.rawValue }
+    }
+
     static func matches(
         requestedTitle: String,
         requestedAuthor: String?,
@@ -59,10 +76,13 @@ enum BookIdentityMatcher {
         candidateAuthor: String?,
         candidateISBN: String?,
         titleMatchPolicy: TitleMatchPolicy = .exact
-    ) -> String? {
+    ) -> Comparison? {
         func clip(_ value: String?) -> String {
-            let text = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? "空" : String(text.prefix(80))
+            let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "未提供" }
+            let bounded = AITextBudget.boundedValue(trimmed, maximumCharacters: 80)
+            let line = bounded.components(separatedBy: .newlines).joined(separator: " ")
+            return bounded.utf8.count < trimmed.utf8.count ? line + "…" : line
         }
         func passes(title: String, author: String?) -> Bool {
             matches(
@@ -73,16 +93,20 @@ enum BookIdentityMatcher {
         }
         if passes(title: candidateTitle, author: candidateAuthor) { return nil }
         if normalizedISBN(requestedISBN) != nil, !isbnMatches(requestedISBN, candidateISBN) {
-            return "ISBN 不一致：库内 \(clip(requestedISBN))，AI 核实为 \(clip(candidateISBN))"
+            let kind: Mismatch = normalizedISBN(candidateISBN) == nil ? .unverifiedISBN : .isbn
+            return Comparison(kind: kind, current: clip(requestedISBN), candidate: clip(candidateISBN))
         }
         if passes(title: requestedTitle, author: candidateAuthor) {
-            return "书名不一致：库内《\(clip(requestedTitle))》，AI 核实为《\(clip(candidateTitle))》"
+            return Comparison(kind: .title, current: clip(requestedTitle), candidate: clip(candidateTitle))
         }
         if passes(title: candidateTitle, author: requestedAuthor) {
-            return "作者不一致：库内「\(clip(requestedAuthor))」，AI 核实为「\(clip(candidateAuthor))」"
+            return Comparison(kind: .author, current: clip(requestedAuthor), candidate: clip(candidateAuthor))
         }
-        return "书名和作者均不一致：库内《\(clip(requestedTitle))》/\(clip(requestedAuthor))，"
-            + "AI 核实为《\(clip(candidateTitle))》/\(clip(candidateAuthor))"
+        return Comparison(
+            kind: .titleAndAuthor,
+            current: "《\(clip(requestedTitle))》 / \(clip(requestedAuthor))",
+            candidate: "《\(clip(candidateTitle))》 / \(clip(candidateAuthor))"
+        )
     }
 
     /// Empty and the "未知作者" placeholder carry no identity evidence.
@@ -92,8 +116,8 @@ enum BookIdentityMatcher {
     }
 
     /// Single wording for identity failures in both fact retrieval and AI简介.
-    static func identityMismatchMessage(_ detail: String) -> String {
-        "身份不匹配：\(detail)"
+    static func identityMismatchMessage(_ mismatch: Mismatch) -> String {
+        "身份不匹配：\(mismatch.rawValue)"
     }
 
     static func isbnMatches(_ requested: String?, _ candidate: String?) -> Bool {
@@ -170,7 +194,7 @@ enum BookIdentityMatcher {
             .filter { !$0.isEmpty })
     }
 
-    private static func normalizedISBN(_ value: String?) -> String? {
+    static func normalizedISBN(_ value: String?) -> String? {
         guard let value else { return nil }
         let normalized = value
             .replacingOccurrences(of: "[^0-9Xx]", with: "", options: .regularExpression)

@@ -2,7 +2,8 @@ import Foundation
 import Darwin
 
 enum AIResearchSourceValidator {
-    static let verificationDisclaimer = "来源 URL 仅作核验线索，App 未独立读取并逐字验证网页正文。"
+    static var verificationDisclaimer: String { verificationLog.sanitized }
+    static let verificationLog: AppLogger.Message = "来源 URL 仅作核验线索，App 未独立读取并逐字验证网页正文。"
 
     static func validate(_ values: [String], endpoint: URL) -> [URL]? {
         guard !values.isEmpty else { return nil }
@@ -14,7 +15,7 @@ enum AIResearchSourceValidator {
         return urls
     }
 
-    private static func isAllowed(_ url: URL, endpoint: URL) -> Bool {
+    static func isAllowed(_ url: URL, endpoint: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = canonicalHost(url),
               let endpointHost = canonicalHost(endpoint) else {

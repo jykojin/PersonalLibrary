@@ -165,9 +165,12 @@ struct ISBNMetadataSourceAdapter: MetadataSourceLookup, Sendable {
 }
 
 extension SequentialBookMetadataLookup {
-    static func live(service: ISBNLookupService = ISBNLookupService()) -> SequentialBookMetadataLookup {
+    static func live(
+        service: ISBNLookupService = ISBNLookupService(),
+        onProgress: EnrichmentProgressHandler? = nil
+    ) -> SequentialBookMetadataLookup {
         SequentialBookMetadataLookup(sources: BookMetadataSource.allCases.map {
             ISBNMetadataSourceAdapter(source: $0, service: service)
-        })
+        }, onProgress: onProgress)
     }
 }

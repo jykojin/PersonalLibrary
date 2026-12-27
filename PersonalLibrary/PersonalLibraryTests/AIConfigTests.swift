@@ -311,6 +311,59 @@ struct AIConfigTests {
         #expect(sources.map(\.host) == ["www.isbn-international.org"])
     }
 
+    @Test("Qwen4-Max 设置页用本次平台搜索结果验证联网能力", arguments: [
+        ("dashscope.aliyuncs.com", "International ISBN Agency", ["https://www.isbn-international.org/"], true),
+        ("workspace-test.cn-beijing.maas.aliyuncs.com", "International ISBN Agency [ref_1]", ["https://www.isbn-international.org/"], true),
+        ("dashscope.aliyuncs.com", "", ["https://www.isbn-international.org/"], true),
+        ("dashscope.aliyuncs.com", "https://www.isbn-international.org/", ["", "https://www.isbn-international.org/"], true),
+        ("dashscope.aliyuncs.com", #"{"status":"ok","sources":["[ref_1]"]}"#, [], false),
+        ("dashscope.aliyuncs.com", "https://www.isbn-international.org/", ["https://dashscope.aliyuncs.com/"], false)
+    ])
+    func qwen4MaxProbeRequiresProviderSearchEvidence(host: String, reply: String, urls: [String], shouldPass: Bool) async throws {
+        let searchResults: [[String: Any]] = urls.enumerated().map { ["index": $0.offset + 1, "url": $0.element] }
+        let envelope: [String: Any] = [
+            "output": [
+                "choices": [["message": ["content": [["text": reply]]], "finish_reason": "stop"]],
+                "search_info": ["search_results": searchResults]
+            ],
+            "usage": ["input_tokens": shouldPass ? 80 : 400, "output_tokens": 18, "plugins": ["search": ["count": 1]]]
+        ]
+        let http = ProbeHTTPDataClient(data: try JSONSerialization.data(withJSONObject: envelope), statusCode: 200)
+        let defaults = UserDefaults(suiteName: "AIConfigTests.\(UUID().uuidString)")!
+        let store = AIConfigStore(defaults: defaults, secretStore: InMemoryAISecretStore())
+        var config = AIPlatformPreset.bailian.defaultConfig()
+        config.endpoint = URL(string: "https://\(host)/compatible-mode/v1")!
+        config.replaceAPIKey("test-key")
+        config.model = "qwen4-max"
+        let service = AIConnectionTestService(store: store, httpClient: http)
+        let revision = store.revision()
+
+        if shouldPass {
+            let verified = try await service.testAndSave(config, expectedStoreRevision: revision)
+            #expect(verified.isAvailable)
+        } else {
+            do {
+                _ = try await service.testAndSave(config, expectedStoreRevision: revision)
+                Issue.record("没有有效的平台来源时不能通过联网检测")
+            } catch {
+                let reason = urls.isEmpty ? "没有返回搜索结果" : "没有可验证的外部网页"
+                #expect(error.localizedDescription.contains(reason))
+            }
+        }
+        #expect(store.load().isAvailable == shouldPass)
+        let requests = await http.requests
+        #expect(!requests.isEmpty)
+        #expect(requests.allSatisfy {
+            $0.url?.absoluteString == "https://\(host)/api/v1/services/aigc/multimodal-generation/generation"
+        })
+        for request in requests {
+            let data = try #require(request.httpBody)
+            let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let parameters = try #require(body["parameters"] as? [String: Any])
+            #expect(parameters["response_format"] == nil)
+        }
+    }
+
     @Test("百炼 token 证据探针只用于官方 Endpoint")
     func bailianSearchCapabilityProbeIsBoundToOfficialEndpoint() {
         let official = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
@@ -877,6 +930,7 @@ private final class FailingOnceAISecretStore: AISecretStore, @unchecked Sendable
 private actor ProbeHTTPDataClient: HTTPDataClient {
     let data: Data
     let statusCode: Int
+    private(set) var requests: [URLRequest] = []
 
     init(data: Data, statusCode: Int) {
         self.data = data
@@ -884,6 +938,7 @@ private actor ProbeHTTPDataClient: HTTPDataClient {
     }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        requests.append(request)
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: statusCode,

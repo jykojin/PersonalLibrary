@@ -41,6 +41,7 @@ struct MetadataSourceReport: Equatable, Sendable {
 struct MetadataLookupOutcome: Sendable {
     let draft: BookDraft
     let sourceReports: [MetadataSourceReport]
+    var fieldSources: [EnrichmentField: BookMetadataSource] = [:]
 }
 
 protocol MetadataSourceLookup: Sendable {
@@ -54,14 +55,17 @@ protocol BookMetadataLookup: Sendable {
 
 struct SequentialBookMetadataLookup: BookMetadataLookup, Sendable {
     private let sources: [any MetadataSourceLookup]
+    private let onProgress: EnrichmentProgressHandler?
 
-    init(sources: [any MetadataSourceLookup]) {
+    init(sources: [any MetadataSourceLookup], onProgress: EnrichmentProgressHandler? = nil) {
         self.sources = sources.sorted { $0.source.priority < $1.source.priority }
+        self.onProgress = onProgress
     }
 
     func lookup(draft: BookDraft, missingFields: Set<EnrichmentField>) async -> MetadataLookupOutcome {
         var current = draft
         var reports: [MetadataSourceReport] = []
+        var fieldSources: [EnrichmentField: BookMetadataSource] = [:]
 
         for source in sources {
             if Task.isCancelled {
@@ -77,6 +81,7 @@ struct SequentialBookMetadataLookup: BookMetadataLookup, Sendable {
                 continue
             }
 
+            await onProgress?("正在查询\(source.source.rawValue)的书目资料…")
             let sourceResult = await source.lookup(draft: current, missingFields: targets)
             guard let candidate = sourceResult.candidate else {
                 reports.append(MetadataSourceReport(source: source.source, status: sourceResult.status))
@@ -85,6 +90,9 @@ struct SequentialBookMetadataLookup: BookMetadataLookup, Sendable {
 
             let merged = current.fillingMissingFields(from: candidate, limitedTo: targets)
             let accepted = merged != current
+            for field in targets where !merged.hasSameValue(as: current, for: field) {
+                fieldSources[field] = source.source
+            }
             current = merged
             let status: LookupSourceStatus
             if !accepted, sourceResult.status == .found {
@@ -98,6 +106,6 @@ struct SequentialBookMetadataLookup: BookMetadataLookup, Sendable {
             ))
         }
 
-        return MetadataLookupOutcome(draft: current, sourceReports: reports)
+        return MetadataLookupOutcome(draft: current, sourceReports: reports, fieldSources: fieldSources)
     }
 }

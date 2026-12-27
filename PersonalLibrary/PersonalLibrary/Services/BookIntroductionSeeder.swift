@@ -1,16 +1,13 @@
 import Foundation
 import SwiftData
 
-/// 「书籍介绍」一次性回填工具。
+/// 从用户选择的书单回填空缺的 AI 简介。
 ///
-/// 数据来自随包资源 `BookIntroductionSeed.json`（由 2026-08-12 的书单导出 + 外部整理的介绍生成）。
 /// 只写 `bookIntroduction` 为空的书，**绝不新增书籍**，所以重复执行安全。
 enum BookIntroductionSeeder {
 
-    static let resourceName = "BookIntroductionSeed"
-
     /// seed 里的一条记录：`intro` 必有，四个匹配键都可能缺失。
-    struct SeedEntry: Decodable {
+    struct SeedEntry: Sendable {
         let title: String?
         let author: String?
         let isbn: String?
@@ -23,14 +20,6 @@ enum BookIntroductionSeeder {
         let updated: Int
         /// 在库里找不到对应书籍的 seed 条数
         let unmatched: Int
-    }
-
-    static func seedURL(in bundle: Bundle = .main) -> URL? {
-        bundle.url(forResource: resourceName, withExtension: "json")
-    }
-
-    static func decode(_ data: Data) throws -> [SeedEntry] {
-        try JSONDecoder().decode([SeedEntry].self, from: data)
     }
 
     /// 按 微信读书ID → ISBN → 书名+作者 的顺序匹配已有书籍，把 `intro` 写进 `bookIntroduction`。

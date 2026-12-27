@@ -4,6 +4,61 @@ import Testing
 
 @Suite("AI Introduction Contract Tests")
 struct AIIntroductionContractTests {
+    @Test("已按 ISBN 核实的《中国思想史》三卷本可在简介引用作品名，不能用单卷代替")
+    func threeVolumeSetAcceptsVerifiedWorkTitle() throws {
+        let title = "中国思想史（修订本）（三卷本）"
+        let draft = BookDraft(title: title, author: "葛兆光", isbn: "9787100240468")
+        let endpoint = AIPlatformPreset.bailian.defaultEndpoint
+        let json = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 450),
+            title: title, author: draft.author, isbn: "9787100240468", bodyTitle: "中国思想史"
+        )
+        for citation in ["《中国思想史》（第二卷）", "《中国思想史（一卷本）》", "《中国思想史》（单卷本）"] {
+            let singleVolume = replacingSectionContent(in: json, at: 0) {
+                $0.replacingOccurrences(of: "《中国思想史》", with: citation)
+            }
+            #expect(throws: AIIntroductionValidationError.missingBookTitle) {
+                try AIIntroductionContract.validateResponse(singleVolume, for: draft, endpoint: endpoint)
+            }
+        }
+
+        let result = try AIIntroductionContract.validateResponse(json, for: draft, endpoint: endpoint)
+        #expect(result.text.contains("《中国思想史》"))
+    }
+
+    @Test("简介首段可使用核验过的作品名，须区别单卷、续编和不同作品", arguments: [
+        ("中国思想史（修订本）（全三册）", "《中國思想史》", true),
+        ("中国思想史（修订本）（全三册）", "《另一部中国思想史》", false),
+        ("中国思想史（修订本）（全三册）", "《中国思想史（第一卷）》", false),
+        ("中国思想史（第一卷）（修订本）", "《中国思想史》", false),
+        ("中国思想史", "《中国思想史续编》", false),
+        ("中国思想史（平装本）", "《中国思想史》", true),
+        ("中国思想史［修订本］［全三册］", "《中國思想史》", true),
+        ("Intellectual History of China (Second Edition, Hardcover)", "《Intellectual History of China》", true),
+        ("Intellectual History of China – Paperback", "《Intellectual History of China》", true),
+        ("中国思想史（修订本）（全三册）", "《中国思想史》（第一卷）", false),
+        ("中国思想史（第一卷）（修订本）", "《中国思想史》 （第一卷）", true),
+        ("中国思想史（第二卷）", "《中国思想史》（第一卷）", false),
+        ("中国思想史（全三册）", "《中国思想史》在第一卷中", true)
+    ])
+    func distinguishesOverviewWorkFromEditionsAndVolumes(title: String, citation: String, accepts: Bool) throws {
+        let identity = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 450),
+            title: title, author: "葛兆光", isbn: "", bodyTitle: "示例图书"
+        )
+        let json = replacingRequestedTitleInBody(in: identity, with: citation)
+        let draft = BookDraft(title: title, author: "葛兆光")
+        let endpoint = URL(string: "https://api.example.com/v1")!
+        if accepts {
+            let result = try AIIntroductionContract.validateResponse(json, for: draft, endpoint: endpoint)
+            #expect(result.text.contains(citation))
+        } else {
+            #expect(throws: AIIntroductionValidationError.missingBookTitle) {
+                try AIIntroductionContract.validateResponse(json, for: draft, endpoint: endpoint)
+            }
+        }
+    }
+
     @Test("AI简介复用有 ISBN 和作者锚点的来源书名兼容")
     func acceptsVerifiedCultureYouthSourceIdentity() throws {
         let page = try #require(DoubanBookPage.parse(EnrichmentFixtures.doubanCultureYouthHTML))
@@ -472,6 +527,41 @@ struct AIIntroductionContractTests {
         }
     }
 
+    @Test("只有 ISBN 时按已核验的书名检查简介首段")
+    func isbnOnlyIntroductionRequiresVerifiedTitleInOverview() throws {
+        let draft = BookDraft(title: "", author: "", isbn: "9787516125250")
+        let endpoint = URL(string: "https://api.example.com/v1")!
+        let json = replacingIdentity(
+            in: makeIntroductionJSON(nonWhitespaceCount: 450),
+            title: "问道", author: "林泰 / 冯虞章", isbn: "7516125253", bodyTitle: "问道"
+        )
+
+        let accepted = try AIIntroductionContract.validateResponse(json, for: draft, endpoint: endpoint)
+        #expect(accepted.text.contains("《问道》"))
+
+        let unrelated = replacingSectionContent(in: json, at: 0) {
+            $0.replacingOccurrences(of: "《问道》", with: "《另一本书》")
+        }
+        #expect(throws: AIIntroductionValidationError.missingBookTitle) {
+            try AIIntroductionContract.validateResponse(unrelated, for: draft, endpoint: endpoint)
+        }
+        let otherEdition = BookDraft(title: "", author: "", isbn: "9787559860774")
+        expectIdentityMismatch {
+            try AIIntroductionContract.validateResponse(json, for: otherEdition, endpoint: endpoint)
+        }
+    }
+
+    @Test("未填书名时简介请求按 ISBN 核实书名并要求在首段使用")
+    func isbnOnlyIntroductionPromptUsesVerifiedTitle() {
+        let draft = BookDraft(title: "  ", author: "", isbn: "9787516125250")
+        let prompt = AIIntroductionContract.prompt(for: draft)
+
+        #expect(prompt.contains(#""title":"""#))
+        #expect(prompt.contains(#""author":"""#))
+        #expect(prompt.contains("按 book_data.isbn 检索并核实完整书名"))
+        #expect(prompt.contains("overview 的 content 必须明确写出 identity.matched_title 中的完整书名"))
+    }
+
     @Test("AI简介正文必须明确包含目标书名")
     func rejectsBodyWithoutRequestedTitle() {
         let endpoint = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1")!
@@ -848,6 +938,16 @@ struct AIIntroductionContractTests {
         }
     }
 
+    @Test("简介请求只包含公共书目信息")
+    func excludesPrivateReadingData() {
+        let draft = BookDraft(title: "样本图书", author: "样本作者", rating: 3, notes: "合成私密笔记标记")
+        let prompt = AIIntroductionContract.prompt(for: draft)
+        #expect(prompt.contains("样本图书"))
+        #expect(!prompt.contains("合成私密笔记标记"))
+        #expect(!prompt.contains(#""rating""#))
+        #expect(!prompt.contains(#""notes""#))
+    }
+
     @Test("AI简介 Prompt 限制用户文本总量并标明不可信数据边界")
     func boundsAndDelimitsPromptInputs() {
         let sentinel = "不应进入请求尾部"
@@ -898,10 +998,15 @@ struct AIIntroductionContractTests {
         #expect(bookData.contains(maliciousAuthor))
     }
 
-    @Test("AI简介 Prompt 使用最终草稿中的 ISBN、译者和定价")
-    func includesCompleteFinalDraftFacts() throws {
+    @Test("查询使用完整书目，简介首句使用保留卷名的正文书名", arguments: [
+        ("中国思想史（修订本）（全三册）", "中国思想史"),
+        ("中国思想史（修订本）（三卷本）", "中国思想史"),
+        ("中国思想史（第一卷）（修订本）", "中国思想史（第一卷）"),
+        ("Intellectual History of China – Paperback", "Intellectual History of China")
+    ])
+    func includesCompleteFinalDraftFacts(title: String, overviewTitle: String) throws {
         let prompt = AIIntroductionContract.prompt(for: BookDraft(
-            title: "示例图书",
+            title: title,
             author: "示例作者",
             translator: "示例译者",
             isbn: "9787000000001",
@@ -916,6 +1021,8 @@ struct AIIntroductionContractTests {
             JSONSerialization.jsonObject(with: data) as? [String: String]
         )
 
+        #expect(bookData["title"] == title)
+        #expect(bookData["overview_title"] == overviewTitle)
         #expect(bookData["isbn"] == "9787000000001")
         #expect(bookData["translator"] == "示例译者")
         #expect(bookData["price"] == "¥58.00")
@@ -929,15 +1036,15 @@ struct AIIntroductionContractTests {
 
         #expect(prompt.contains(#""status": "ok""#))
         #expect(prompt.contains(#""identity": {"#))
-        #expect(prompt.contains(#""matched_title": "与 book_data.title 匹配的书名""#))
-        #expect(prompt.contains(#""matched_author": "与 book_data.author 匹配的作者""#))
+        #expect(prompt.contains(#""matched_title": "联网核实的完整书名""#))
+        #expect(prompt.contains(#""matched_author": "联网核实的作者，book_data.author 非空时必须匹配""#))
         #expect(prompt.contains(#""matched_isbn": "与 book_data.isbn 等价的 ISBN"#))
         #expect(prompt.contains("identity.matched_isbn 必须返回联网来源核实到的等价 ISBN"))
         for kind in ["overview", "analysis", "experience", "recommendations"] {
             #expect(prompt.contains(#""kind": "\#(kind)""#))
         }
         #expect(prompt.contains("内容方向，不是逐项验收清单"))
-        #expect(prompt.contains("overview 的 content 必须明确写出 book_data.title 中的完整书名"))
+        #expect(prompt.contains("overview 的 content 必须明确写出 book_data.overview_title 中的完整书名"))
         #expect(!prompt.contains("analysis 正文必须明确写出"))
         #expect(!prompt.contains("experience 正文必须明确写出"))
         #expect(!prompt.contains("recommendations 正文必须明确写出"))
@@ -988,8 +1095,8 @@ struct AIIntroductionContractTests {
 
     @Test("AI简介与事实检索的身份不匹配提示措辞一致且带具体差异")
     func identityMismatchMessageMatchesFactRetrieval() {
-        let detail = "ISBN 不一致：库内 9787108036681，AI 核实为 9787559860774"
-        #expect(AIIntroductionValidationError.identityMismatch(detail).localizedDescription == "身份不匹配：\(detail)")
+        let detail = BookIdentityMatcher.Comparison(kind: .isbn, current: "9787108036681", candidate: "9787559860774")
+        #expect(AIIntroductionValidationError.identityMismatch(detail).localizedDescription == "身份不匹配：ISBN 不一致")
         #expect(
             AIIntroductionValidationError.identityMismatch(detail).localizedDescription
                 == AIEnrichmentContractError.identityMismatch(detail).localizedDescription

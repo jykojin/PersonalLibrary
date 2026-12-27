@@ -586,16 +586,9 @@ struct BookRowView: View {
             loadCoverOnAppear()
         }
         .onDisappear { cancelFetch() }
-        .onChange(of: book.coverImageData) { _, newData in
-            // 封面被编辑后，清除缓存并刷新
-            let cacheKey = "\(book.title)|\(book.author)"
-            if let data = newData, let img = UIImage(data: data) {
-                CoverImageCache.shared.set(img, for: cacheKey)
-                coverImage = img
-            } else {
-                CoverImageCache.shared.remove(for: cacheKey)
-                coverImage = nil
-            }
+        .onBookCoverChange(book) {
+            coverImage = nil
+            loadCoverOnAppear()
         }
     }
 
@@ -663,74 +656,43 @@ struct BookRowView: View {
         }
     }
 
-    /// 行出现时加载封面 — 全异步 + debounce，滚动时不触发 I/O
-    private func loadCoverOnAppear() {
-        if coverImage != nil { return }
+    enum StoredCover {
+        case missing(BookCoverSnapshot)
+        case stored(UIImage?)
+    }
 
-        let cacheKey = "\(book.title)|\(book.author)"
-
-        // 1. 内存缓存命中 → 零开销，同步返回
-        if let cached = CoverImageCache.shared.image(for: cacheKey) {
-            coverImage = cached
-            return
-        }
-
-        // 2. debounce 150-300ms（随机抖动，避免一屏多本同时醒来触发批量 layout）
-        fetchTask = Task {
-            let jitter = Int.random(in: 150...300)
-            try? await Task.sleep(for: .milliseconds(jitter))
-            guard !Task.isCancelled else { return }
-
-            // Layer 3 修复：将 externalStorage 读取移到后台线程
-            // book.coverImageData 会触发 SQLite fault，不能在主线程做
-            let hasCover = book.hasCoverData
-            let bookTitle = book.title
-            let coverURL = book.coverImageURL
-            let isbn = book.isbn
-            let doubanURL = book.doubanURL
-            let author = book.author
-
-            if hasCover {
-                let t0 = CFAbsoluteTimeGetCurrent()
-                // externalStorage 读 + 解码全部在后台线程
-                let img = await Task.detached(priority: .utility) {
-                    let data = book.coverImageData
-                    guard let data else { return nil as UIImage? }
-                    return UIImage(data: data)
-                }.value
-                let t1 = CFAbsoluteTimeGetCurrent()
-                AppLogger.perf("cover DB \(bookTitle) | total:\(Int((t1-t0)*1000))ms", category: "ListPerf")
-                guard let img, !Task.isCancelled else { return }
-                CoverImageCache.shared.set(img, for: cacheKey)
-                coverImage = img
-                return
+    static func storedCover(for book: Book) async -> StoredCover {
+        guard let snapshot = await BookCoverSnapshot.read(for: book) else { return .stored(nil) }
+        return await Task.detached(priority: .utility) {
+            if let image = snapshot.image {
+                snapshot.cache(image)
+                return .stored(image)
             }
+            return snapshot.hasLocalCover ? .stored(nil) : .missing(snapshot)
+        }.value
+    }
 
-            // 无本地数据 → 再等 350ms 网络下载（总共 500ms debounce）
-            try? await Task.sleep(for: .milliseconds(350))
+    /// 行出现时延迟读取，离开时取消，避免快速滚动产生多余 I/O。
+    private func loadCoverOnAppear() {
+        cancelFetch()
+        fetchTask = Task {
+            try? await Task.sleep(for: .milliseconds(Int.random(in: 150...300)))
             guard !Task.isCancelled else { return }
-
-            let tNet0 = CFAbsoluteTimeGetCurrent()
-            let data = await CoverFetchService.shared.fetchCoverThrottled(
-                coverImageURL: coverURL,
-                isbn: isbn,
-                doubanURL: doubanURL,
-                title: bookTitle,
-                author: author
-            )
-            let tNet1 = CFAbsoluteTimeGetCurrent()
-            AppLogger.perf("cover NET \(bookTitle) | time:\(Int((tNet1-tNet0)*1000))ms got:\(data?.count ?? 0)", category: "ListPerf")
-
-            guard let data, !Task.isCancelled else { return }
-            let img = await Task.detached(priority: .utility) {
-                UIImage(data: data)
-            }.value
-            guard let img, !Task.isCancelled else { return }
-
-            CoverImageCache.shared.set(img, for: cacheKey)
-            coverImage = img
-            // 不在列表写入 book.coverImageData — 避免滚动时多次 DB 写入触发
-            // @Query 级联刷新导致卡顿。持久化由详情页/编辑页按需完成。
+            let localCover = await Self.storedCover(for: book)
+            guard !Task.isCancelled else { return }
+            switch localCover {
+            case .stored(let image):
+                coverImage = image
+            case .missing(let snapshot):
+                coverImage = nil
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let data = await snapshot.download(for: book) else { return }
+                let image = await Task.detached(priority: .utility) { UIImage(data: data) }.value
+                guard let image, !Task.isCancelled else { return }
+                snapshot.cache(image)
+                coverImage = image
+                // 列表只写内存缓存，详情和编辑页按需持久化。
+            }
         }
     }
 

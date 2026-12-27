@@ -1,6 +1,6 @@
 import Foundation
 
-/// 文件日志工具 — 写入 Documents/logs/ 目录，支持 rotation
+/// 文件日志工具 — 写入应用私有缓存目录，支持 rotation
 /// - 单文件最大 2MB
 /// - 保留最近 3 个日志文件
 /// - 文件命名: app.log (当前), app.1.log, app.2.log
@@ -13,24 +13,34 @@ final class FileLogger: @unchecked Sendable {
     private let maxFileSize: UInt64 = 2 * 1024 * 1024  // 2MB
     private let maxFiles = 3
 
-    private init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        logDirectory = docs.appendingPathComponent("logs", isDirectory: true)
-
-        // 确保目录存在
-        try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-
+    init(caches: URL = URL.cachesDirectory, documents: URL = URL.documentsDirectory,
+         temporary: URL = FileManager.default.temporaryDirectory) {
+        let fm = FileManager.default
+        logDirectory = caches.appendingPathComponent("PersonalLibraryDiagnostics", isDirectory: true)
         currentLogURL = logDirectory.appendingPathComponent("app.log")
-
-        // 启动时写分隔线
-        let separator = "\n--- APP LAUNCH \(Self.dateFormatter.string(from: Date())) ---\n"
-        appendToFile(separator)
+        try? fm.createDirectory(at: logDirectory, withIntermediateDirectories: true,
+                                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        // 旧版文件含明文书目，仅清理应用生成的三个轮换文件和带时间戳的分享副本。
+        let legacy = documents.appendingPathComponent("logs", isDirectory: true)
+        for name in ["app.log", "app.1.log", "app.2.log"] {
+            try? fm.removeItem(at: legacy.appendingPathComponent(name))
+        }
+        if let exports = try? fm.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) {
+            for file in exports where file.lastPathComponent.range(
+                of: #"^PersonalLibrary_logs_[0-9]{8}_[0-9]{6}\.txt$"#, options: .regularExpression
+            ) != nil {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 
-    func log(_ message: String) {
-        let timestamp = Self.timeFormatter.string(from: Date())
-        let line = "[\(timestamp)] \(message)\n"
+    func log(_ message: AppLogger.Message, level: AppLogger.Level? = .info, category: StaticString = "General") {
+        let formatted = "[\(level?.prefix ?? "PERF")][\(category)] \(message.sanitized)"
+        #if DEBUG
+        print(formatted)
+        #endif
         queue.async { [weak self] in
+            let line = "[\(Self.timeFormatter.string(from: Date()))] \(formatted)\n"
             self?.appendToFile(line)
             self?.rotateIfNeeded()
         }
@@ -80,23 +90,16 @@ final class FileLogger: @unchecked Sendable {
         guard let contents = try? fm.contentsOfDirectory(at: logDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
             return []
         }
-        return contents
-            .filter { $0.pathExtension == "log" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return ["app.log", "app.1.log", "app.2.log"].compactMap { name in
+            contents.first { $0.lastPathComponent == name }
+        }
     }
 
     /// 合并所有日志内容（用于导出）
     /// 在 queue 上同步执行，确保与写入不冲突
     func mergedContent() -> String {
         queue.sync {
-            let fm = FileManager.default
-            guard let contents = try? fm.contentsOfDirectory(at: logDirectory, includingPropertiesForKeys: nil) else {
-                return "[ERROR] Cannot list logDirectory: \(logDirectory.path)"
-            }
-            let files = contents.filter { $0.pathExtension == "log" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            if files.isEmpty {
-                return "[ERROR] No .log files in: \(logDirectory.path), contents: \(contents.map(\.lastPathComponent))"
-            }
+            let files = listLogFiles().reversed()
             var result = ""
             for file in files {
                 if let data = try? Data(contentsOf: file) {

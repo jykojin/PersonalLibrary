@@ -8,6 +8,8 @@ actor WeReadSyncService {
     private let weReadService: any WeReadDataSource
     private let enrichmentCoordinator: any BookEnriching
     private let runControl: RunControl
+    private let coverDownloader: @Sendable (String) async -> Data?
+    private let recordCompletion: @Sendable (ModelContainer, Date) -> Void
 
     /// 生产环境共享一个控制器来协调自动/手工同步；测试可注入隔离实例。
     final class RunControl: @unchecked Sendable {
@@ -122,11 +124,17 @@ actor WeReadSyncService {
     init(
         provider: any WeReadDataSource = WeReadService(),
         enrichmentCoordinator: any BookEnriching = EnrichmentCoordinator.live(),
-        runControl: RunControl = .shared
+        runControl: RunControl = .shared,
+        recordCompletion: @escaping @Sendable (ModelContainer, Date) -> Void = { _, date in
+            WeReadSyncService.lastSyncDate = date
+        },
+        coverDownloader: @escaping @Sendable (String) async -> Data? = { await BookService.downloadImage(from: $0) }
     ) {
         self.weReadService = provider
         self.enrichmentCoordinator = enrichmentCoordinator
         self.runControl = runControl
+        self.coverDownloader = coverDownloader
+        self.recordCompletion = recordCompletion
     }
 
     func cancelCurrentSync() {
@@ -333,6 +341,14 @@ actor WeReadSyncService {
         let modelContext = ModelContext(container)
         modelContext.autosaveEnabled = false
 
+        let provider = weReadService
+        let generation = provider.authorizationGeneration
+        let isCurrent: @Sendable () -> Bool = { provider.authorizationGeneration == generation && !Task.isCancelled }
+        func interrupted() -> SyncResult {
+            result.error = "同步已取消或登录状态已变更"
+            return result
+        }
+
         // 1. 检查连接状态
         let p1 = SyncProgress(current: 0, total: 0, phase: "检查登录")
         onProgress?(p1)
@@ -351,16 +367,23 @@ actor WeReadSyncService {
             }
         }
 
+        guard isCurrent() else { return interrupted() }
+
         // Capture remote identities already known locally before the shelf request.
         // If one is deleted while that request is in flight, do not resurrect it as a new import.
         let preflightWeReadBookIDs: Set<String>
+        let preflightOwnedRecords: Set<PersistentIdentifier>
         do {
             let descriptor = FetchDescriptor<Book>(
                 predicate: #Predicate { $0.wereadBookId != nil }
             )
-            preflightWeReadBookIDs = Set(
-                try modelContext.fetch(descriptor).compactMap(\.wereadBookId)
-            )
+            let local = try modelContext.fetch(descriptor)
+            preflightWeReadBookIDs = Set(local.filter {
+                $0.wereadConnectionID == generation
+            }.compactMap(\.wereadBookId))
+            preflightOwnedRecords = Set(local.filter {
+                generation != nil && $0.wereadConnectionID == generation
+            }.map(\.persistentModelID))
         } catch {
             result.error = "读取本地数据失败: \(error.localizedDescription)"
             return result
@@ -370,9 +393,9 @@ actor WeReadSyncService {
         let p3 = SyncProgress(current: 0, total: 0, phase: "拉取书架")
         onProgress?(p3)
         runControl.setProgress(p3)
-        let remoteBooks: [WeReadImportItem]
+        let shelf: WeReadShelfSnapshot
         do {
-            remoteBooks = try await weReadService.fetchAllBooks()
+            shelf = try await weReadService.fetchShelfSnapshot()
         } catch let wereadError as WeReadError {
             switch wereadError {
             case .cookieExpired, .authFailed:
@@ -386,6 +409,8 @@ actor WeReadSyncService {
             return result
         }
 
+        guard isCurrent() else { return interrupted() }
+        let remoteBooks = shelf.items
         result.totalRemote = remoteBooks.count
 
         // 4. 获取本地已有的微信读书书籍
@@ -400,13 +425,11 @@ actor WeReadSyncService {
             return result
         }
 
-        // 建立 bookId → 本地 Book 的映射
-        var localBookMap: [String: Book] = [:]
-        for book in localWeReadBooks {
-            if let wid = book.wereadBookId {
-                localBookMap[wid] = book
-            }
+        // 公共书号不能证明读者归属。旧版无连接信息的书保留原样。
+        let eligibleRecords = localWeReadBooks.filter {
+            $0.wereadConnectionID == generation
         }
+        let localBookMap = Dictionary(grouping: eligibleRecords, by: \.wereadBookId)
 
         // 5. 获取或创建"微信读书"标签和书架
         let wereadTag: Tag
@@ -429,8 +452,9 @@ actor WeReadSyncService {
         var existingItems: [(Book, WeReadImportItem)] = []
         var unmatchedItems: [WeReadImportItem] = []
         for item in remoteBooks {
-            if let existingBook = localBookMap[item.id] {
-                guard !existingBook.isArchived else { continue }
+            let candidates = (localBookMap[item.id] ?? []).filter { $0.bookType == item.bookType }
+            if let existingBook = candidates.first {
+                guard candidates.count == 1, !existingBook.isArchived else { continue }
                 existingItems.append((existingBook, item))
             } else if preflightWeReadBookIDs.contains(item.id) {
                 // The user or CloudKit deleted this known record while the shelf request waited.
@@ -505,6 +529,7 @@ actor WeReadSyncService {
         onProgress?(p6a)
         runControl.setProgress(p6a)
 
+        var addedBooks: [Book] = []
         // 6b. 处理未匹配的书（需要逐本查数据库，但数量通常很少）
         for (index, item) in unmatchedItems.enumerated() {
             guard !Task.isCancelled else { break }
@@ -513,9 +538,16 @@ actor WeReadSyncService {
                 onProgress?(p6b)
                 runControl.setProgress(p6b)
             }
-            let matched = findExistingBook(item: item, modelContext: modelContext)
+            let matched: Book?
+            do {
+                matched = try item.unboundLocalMatch(in: modelContext)
+            } catch {
+                result.error = "读取本地数据失败: \(error.localizedDescription)"
+                return result
+            }
             if let existingBook = matched {
                 existingBook.wereadBookId = item.id
+                existingBook.wereadConnectionID = generation
                 if existingBook.bookshelf == nil {
                     existingBook.bookshelf = wereadShelf
                 }
@@ -528,7 +560,9 @@ actor WeReadSyncService {
                 if updated.progressChanged { result.progressUpdated += 1 }
                 if updated.statusChanged { result.statusUpdated += 1 }
             } else {
-                importNewBook(item: item, tag: wereadTag, shelf: wereadShelf, modelContext: modelContext)
+                let newBook = importNewBook(item: item, tag: wereadTag, shelf: wereadShelf, modelContext: modelContext)
+                newBook.wereadConnectionID = generation
+                addedBooks.append(newBook)
                 result.newBooksImported += 1
             }
         }
@@ -536,8 +570,9 @@ actor WeReadSyncService {
         // 6c. 删除检测：本地有 wereadBookId 但远程书架中不存在 → 逻辑删除
         let remoteBookIds = Set(remoteBooks.map(\.id))
         var archivedCount = 0
-        for book in localWeReadBooks {
-            guard let wid = book.wereadBookId else { continue }
+        for book in localWeReadBooks where shelf.isComplete && !Task.isCancelled {
+            guard let generation, book.wereadConnectionID == generation,
+                  let wid = book.wereadBookId, preflightOwnedRecords.contains(book.persistentModelID) else { continue }
             if !remoteBookIds.contains(wid) && !book.isArchived {
                 book.isArchived = true
                 archivedCount += 1
@@ -545,11 +580,13 @@ actor WeReadSyncService {
         }
         result.booksArchived = archivedCount
 
+        guard isCurrent() else { return interrupted() }
         // 7. 最终保存
         do {
             try modelContext.save()
         } catch {
             result.error = "保存数据失败: \(error.localizedDescription)"
+            return result
         }
 
         // 8. 记录导入历史（仅当有新书导入时）
@@ -567,27 +604,19 @@ actor WeReadSyncService {
         // 9. 串行执行：封面下载 → 信息补全 → 划线拉取（带进度回调，支持取消）
 
         // 9a. 封面下载（每 3 本暂停 1 秒）
-        if result.newBooksImported > 0 && !Task.isCancelled {
-            let coverDescriptor = FetchDescriptor<Book>(
-                predicate: #Predicate { $0.coverImageData == nil && $0.coverImageURL != nil }
-            )
-            let booksNeedCover = (try? modelContext.fetch(coverDescriptor)) ?? []
-            for (index, book) in booksNeedCover.enumerated() {
-                guard !Task.isCancelled else { break }
-                let p9a = SyncProgress(current: index + 1, total: booksNeedCover.count, phase: "下载封面", detail: book.title)
-                onProgress?(p9a)
-                runControl.setProgress(p9a)
-                guard let urlStr = book.coverImageURL, !urlStr.isEmpty else { continue }
-                if index > 0 && index % 3 == 0 {
-                    try? await Task.sleep(for: .seconds(1))
-                }
-                if let data = await self.downloadImage(from: urlStr) {
-                    book.coverImageData = data
-                }
+        let targets = addedBooks.compactMap(WeReadCoverTarget.init)
+        for (index, target) in targets.enumerated() {
+            guard !Task.isCancelled else { break }
+            let progress = SyncProgress(current: index + 1, total: targets.count, phase: "下载封面", detail: target.title)
+            onProgress?(progress)
+            runControl.setProgress(progress)
+            if index > 0 && index % 3 == 0 {
+                try? await Task.sleep(for: .seconds(1))
             }
-            try? modelContext.save()
+            await target.download(in: container, isCurrent: isCurrent, using: coverDownloader)
         }
 
+        guard isCurrent() else { return interrupted() }
         // 9b. 逐本处理：补全 + 划线（增量：用 notebooks 划线数变化驱动划线重拉，支持取消传播）
         if !Task.isCancelled {
             let bgContext = ModelContext(container)
@@ -597,19 +626,31 @@ actor WeReadSyncService {
             let allDescriptor = FetchDescriptor<Book>(
                 predicate: #Predicate<Book> { $0.wereadBookId != nil }
             )
-            let allWeReadBooks = (try? bgContext.fetch(allDescriptor)) ?? []
+            let allWeReadBooks = ((try? bgContext.fetch(allDescriptor)) ?? []).filter { book in
+                book.wereadConnectionID == generation && book.wereadBookId.map(remoteBookIds.contains) == true
+            }
 
             if !allWeReadBooks.isEmpty {
-                // 一次性拉取每本书的划线数（Skill 模式有；Web 模式或失败时为 nil → 降级为只在首次补全时拉划线）
+                // Skill 用划线计数判断变化，Web 没有计数，每轮只检查一小批。
                 let notebookCountMap = (try? await weReadService.fetchNotebookCounts()).flatMap { $0 }
+
+                guard isCurrent() else { return interrupted() }
+                let polling = notebookCountMap == nil && provider.usesBookmarkPolling
+                let pollingIDs = polling ? Self.bookmarkPollingIDs(in: allWeReadBooks, onShelf: remoteBookIds) : []
+                func needsBookmarks(_ book: Book, id: String) -> Bool {
+                    if let counts = notebookCountMap {
+                        let remoteCount = counts[id] ?? 0
+                        return remoteCount != book.wereadBookmarkCount ||
+                            (remoteCount > 0 && book.wereadHighlights == nil && book.wereadHighlightsCheckedAt == nil)
+                    }
+                    return polling ? pollingIDs.contains(id) : book.wereadEnrichedDate == nil
+                }
 
                 // 预筛选真正需要处理的书：需补全 或（Skill 模式下）划线数有变化。
                 // 无变化的书直接排除，既不发请求也不计入进度，避免发烫和无意义遍历。
                 let booksToProcess = allWeReadBooks.filter { book in
                     guard let bookId = book.wereadBookId else { return false }
-                    let notebookChanged = notebookCountMap.map {
-                        ($0[bookId] ?? 0) != book.wereadBookmarkCount
-                    } ?? false
+                    let notebookChanged = needsBookmarks(book, id: bookId)
                     return WeReadEnrichmentPolicy.shouldProcess(
                         isArchived: book.isArchived,
                         hasCompletedWeReadEnrichment: book.wereadEnrichedDate != nil,
@@ -635,13 +676,10 @@ actor WeReadSyncService {
                         }
                     }
 
-                    // 此 context 仅做一次性 bookId 查询（每本只查一次），不会命中自身缓存
-                    // （bgContext 自身缓存可能过期，单独的 read-only context 保证 fetch 直接读 store）
-                    let checkContext = ModelContext(container)
                     // 只在"做过网络请求的书"之间限速，避免无变化书拖慢整体节奏
                     var madeWeReadNetworkCall = false
                     for (index, book) in booksToProcess.enumerated() {
-                        guard !Task.isCancelled else { break }
+                        guard isCurrent() else { return interrupted() }
                         let persistentID = book.persistentModelID
                         var shouldStopAfterCurrentBook = false
                         let p9b = SyncProgress(
@@ -657,26 +695,18 @@ actor WeReadSyncService {
 
                         // 并发保护：用独立 context 读取最新归档和补全状态。
                         // 归档是隐私边界；读取失败时也不继续向外部服务发送图书信息。
-                        var needsEnrich = (book.wereadEnrichedDate == nil)
-                        guard let freshBook = try? checkContext.fetch(FetchDescriptor<Book>(
-                            predicate: #Predicate { $0.wereadBookId == bookId }
-                        )).first, !freshBook.isArchived else {
+                        func ownedBook(in context: ModelContext) -> Book? {
+                            Self.activeBook(for: persistentID, in: context, remoteID: bookId, connection: generation)
+                        }
+                        guard let freshBook = ownedBook(in: ModelContext(container)) else {
                             continue
                         }
-                        if needsEnrich, freshBook.wereadEnrichedDate != nil {
-                            needsEnrich = false
-                        }
-                        let needsAIIntroduction = book.lastAIEnrichmentDate == nil
-                            && BookDraft(book: book).missingFields.contains(.aiIntroduction)
+                        let needsEnrich = freshBook.wereadEnrichedDate == nil
+                        let needsAIIntroduction = freshBook.lastAIEnrichmentDate == nil
+                            && BookDraft(book: freshBook).missingFields.contains(.aiIntroduction)
 
-                        // 是否需要拉划线：Skill 模式按划线数变化；Web 模式仅首次补全时拉（保持现状）
                         let remoteNoteCount = notebookCountMap?[bookId] ?? 0
-                        let needsBookmarkFetch: Bool
-                        if notebookCountMap != nil {
-                            needsBookmarkFetch = (remoteNoteCount != book.wereadBookmarkCount)
-                        } else {
-                            needsBookmarkFetch = needsEnrich
-                        }
+                        let needsBookmarkFetch = needsBookmarks(freshBook, id: bookId)
 
                         // 都不需要（并发场景下可能发生）→ 跳过，不限速
                         if !needsEnrich && !needsBookmarkFetch && !needsAIIntroduction { continue }
@@ -688,7 +718,7 @@ actor WeReadSyncService {
                             needsBookmarkFetch: needsBookmarkFetch
                         ) {
                             try? await Task.sleep(for: .seconds(2))
-                            guard !Task.isCancelled else { break }
+                            guard isCurrent() else { return interrupted() }
                         }
                         if needsEnrich || needsBookmarkFetch {
                             madeWeReadNetworkCall = true
@@ -704,12 +734,13 @@ actor WeReadSyncService {
                                 } else {
                                     enrichResult = try await weReadService.enrichBook(bookId: bookId)
                                 }
+                                guard isCurrent() else { return interrupted() }
                                 guard try Self.commitWeReadMetadata(
                                     enrichResult,
                                     to: persistentID,
-                                    in: container
+                                    in: container, remoteID: bookId, connection: generation
                                 ) else { continue }
-                                enrichSucceeded = true
+                                enrichSucceeded = enrichResult.isComplete
                             } catch {
                                 AppLogger.warning("微信读书补全失败 (\(book.title)): \(error)", category: "WeReadSync")
                             }
@@ -717,33 +748,33 @@ actor WeReadSyncService {
                         }
 
                         // 微信补全期间可能被用户或 CloudKit 归档；AI 调用前必须读取最新快照。
-                        guard let aiSnapshot = EnrichmentBookPersistence.activeSnapshot(
-                            for: persistentID,
-                            in: container
-                        ) else { continue }
+                        guard isCurrent() else { return interrupted() }
+                        guard let aiBook = ownedBook(in: ModelContext(container)) else { continue }
+                        let aiDraft = BookDraft(book: aiBook)
 
                         // (1b) 统一补全：平台书只生成 AI简介；用户导入书走完整来源链与 AI 兜底。
-                        let isUserImported = aiSnapshot.isWereadUserImported || bookId.hasPrefix("CB_")
-                        if let mode = WeReadEnrichmentPolicy.mode(
+                        let isUserImported = aiBook.isWereadUserImported || bookId.hasPrefix("CB_")
+                        if aiBook.lastAIEnrichmentDate == nil, let mode = WeReadEnrichmentPolicy.mode(
                             isUserImported: isUserImported,
                             needsWeReadEnrichment: needsEnrich,
-                            aiIntroductionMissing: aiSnapshot.draft.missingFields.contains(.aiIntroduction)
+                            aiIntroductionMissing: aiDraft.missingFields.contains(.aiIntroduction)
                         ) {
                             let outcome = await enrichmentCoordinator.enrich(
-                                aiSnapshot.draft,
+                                aiDraft,
                                 mode: mode,
                                 localAuthorDescription: nil
                             )
+                            guard isCurrent() else { return interrupted() }
                             if outcome.aiStatus != .notAttempted {
                                 result.tokenUsage.add(outcome.tokenUsage)
                             }
-                            let committedOutcome = try? EnrichmentBookPersistence.commitWeRead(
-                                outcome,
-                                to: persistentID,
-                                in: container
-                            )
-                            if committedOutcome?.changedFields.isEmpty == false && !enrichSucceeded {
-                                result.booksEnriched += 1
+                            if ownedBook(in: ModelContext(container)) != nil {
+                                let committed = try? EnrichmentBookPersistence.commitWeRead(
+                                    outcome, to: persistentID, in: container
+                                )
+                                if committed?.changedFields.isEmpty == false && !enrichSucceeded {
+                                    result.booksEnriched += 1
+                                }
                             }
                             if AIEnrichmentAttemptPolicy.shouldStopBatch(for: outcome.aiStatus) {
                                 result.aiStopReason = "AI 智能补全已中止：\(outcome.aiStatus.displayText)"
@@ -766,10 +797,7 @@ actor WeReadSyncService {
                         var fetchedBookmarks: [WeReadBookmark]?
                         var bookmarkFetchSucceeded = false
                         if needsBookmarkFetch {
-                            guard EnrichmentBookPersistence.activeSnapshot(
-                                for: persistentID,
-                                in: container
-                            ) != nil else {
+                            guard ownedBook(in: ModelContext(container)) != nil else {
                                 if shouldStopAfterCurrentBook { break }
                                 continue
                             }
@@ -783,21 +811,20 @@ actor WeReadSyncService {
                         }
 
                         // 所有异步请求完成后重新读取，归档/删除时不写回任何在途结果。
+                        guard isCurrent() else { return interrupted() }
                         let finalContext = ModelContext(container)
                         finalContext.autosaveEnabled = false
-                        guard let finalBook = Self.activeBook(
-                            for: persistentID,
-                            in: finalContext
-                        ) else {
+                        guard let finalBook = ownedBook(in: finalContext) else {
                             if shouldStopAfterCurrentBook { break }
                             continue
                         }
+                        if bookmarkFetchSucceeded || (polling && needsBookmarkFetch) {
+                            finalBook.wereadHighlightsCheckedAt = .now
+                        }
                         if bookmarkFetchSucceeded {
-                            if let fetchedBookmarks, !fetchedBookmarks.isEmpty {
-                                let formatted = WeReadSyncService.formatBookmarksStatic(fetchedBookmarks)
-                                if finalBook.notes != formatted {
-                                    finalBook.notes = formatted
-                                }
+                            if let fetchedBookmarks {
+                                finalBook.wereadHighlights = fetchedBookmarks.isEmpty
+                                    ? nil : Self.formatBookmarksStatic(fetchedBookmarks)
                             }
                             if notebookCountMap != nil {
                                 finalBook.wereadBookmarkCount = remoteNoteCount
@@ -817,12 +844,26 @@ actor WeReadSyncService {
             }
         }
 
+        guard isCurrent() else { return interrupted() }
         // 12. 记录同步时间
         if Self.shouldRecordSyncCompletion(for: result) {
-            Self.lastSyncDate = Date()
+            recordCompletion(container, Date())
         }
 
         return result
+    }
+
+    private static func bookmarkPollingIDs(in books: [Book], onShelf: Set<String>) -> Set<String> {
+        let cutoff = Date.now.addingTimeInterval(-syncInterval)
+        let due = books.filter { book in
+            guard !book.isArchived, let id = book.wereadBookId, onShelf.contains(id) else { return false }
+            return (book.wereadHighlightsCheckedAt ?? .distantPast) < cutoff
+        }.sorted { left, right in
+            let lhs = left.wereadHighlightsCheckedAt ?? .distantPast
+            let rhs = right.wereadHighlightsCheckedAt ?? .distantPast
+            return lhs == rhs ? (left.wereadBookId ?? "") < (right.wereadBookId ?? "") : lhs < rhs
+        }
+        return Set(due.prefix(8).compactMap(\.wereadBookId))
     }
 
     private static func isArchived(bookId: String, in container: ModelContainer) -> Bool {
@@ -840,11 +881,12 @@ actor WeReadSyncService {
     private static func commitWeReadMetadata(
         _ result: WeReadEnrichResult,
         to id: PersistentIdentifier,
-        in container: ModelContainer
+        in container: ModelContainer,
+        remoteID: String, connection: UUID?
     ) throws -> Bool {
         let context = ModelContext(container)
         context.autosaveEnabled = false
-        guard let book = activeBook(for: id, in: context) else { return false }
+        guard let book = activeBook(for: id, in: context, remoteID: remoteID, connection: connection) else { return false }
         result.applyToBook(book)
         try context.save()
         return true
@@ -852,14 +894,14 @@ actor WeReadSyncService {
 
     private static func activeBook(
         for id: PersistentIdentifier,
-        in context: ModelContext
+        in context: ModelContext, remoteID: String, connection: UUID?
     ) -> Book? {
         var descriptor = FetchDescriptor<Book>(
             predicate: #Predicate { $0.persistentModelID == id }
         )
         descriptor.fetchLimit = 1
         guard let book = try? context.fetch(descriptor).first,
-              !book.isArchived else {
+              !book.isArchived, book.wereadBookId == remoteID, book.wereadConnectionID == connection else {
             return nil
         }
         return book
@@ -934,7 +976,7 @@ actor WeReadSyncService {
         tag: Tag,
         shelf: Bookshelf,
         modelContext: ModelContext
-    ) {
+    ) -> Book {
         let book = Book(
             title: item.title,
             author: item.author,
@@ -990,44 +1032,10 @@ actor WeReadSyncService {
         book.tags = bookTags
 
         modelContext.insert(book)
+        return book
     }
 
     // MARK: - Helpers
-
-    /// 查找已有书籍（防止电子书和纸质书混淆）
-    /// 优先 ISBN+bookType（电子书/有声书），其次 书名+作者+bookType（只匹配电子书/有声书）
-    /// 使用内存过滤避免 SwiftData #Predicate 对 enum 比较的已知问题
-    private func findExistingBook(
-        item: WeReadImportItem,
-        modelContext: ModelContext
-    ) -> Book? {
-        // 1. 优先 ISBN + bookType（电子书/有声书）匹配
-        if let isbn = item.isbn, !isbn.isEmpty {
-            let isbnStr = isbn
-            let isbnDescriptor = FetchDescriptor<Book>(
-                predicate: #Predicate { $0.isbn == isbnStr }
-            )
-            if let isbnMatches = try? modelContext.fetch(isbnDescriptor),
-               let match = isbnMatches.first(where: {
-                   !$0.isArchived && ($0.bookType == .ebook || $0.bookType == .audiobook)
-               }) {
-                return match
-            }
-        }
-
-        // 2. 书名 + 作者 + bookType（只匹配电子书/有声书，不匹配纸质书）
-        let title = item.title
-        let author = item.author
-        let titleDescriptor = FetchDescriptor<Book>(
-            predicate: #Predicate { $0.title == title && $0.author == author }
-        )
-        if let titleMatches = try? modelContext.fetch(titleDescriptor) {
-            return titleMatches.first(where: {
-                !$0.isArchived && ($0.bookType == .ebook || $0.bookType == .audiobook)
-            })
-        }
-        return nil
-    }
 
     /// 解析出版日期字符串（微信读书格式如 "2020-01" 或 "2020-01-15" 或 "2020"）
     static func parsePublishDate(_ dateString: String) -> Date? {
@@ -1058,8 +1066,6 @@ actor WeReadSyncService {
         }
 
         var lines: [String] = []
-        lines.append("【微信读书划线】")
-        lines.append("")
 
         for (chapter, texts) in sections.sorted(by: { $0.key < $1.key }) {
             lines.append("## \(chapter)")
@@ -1084,9 +1090,6 @@ actor WeReadSyncService {
         Self.formatBookmarksStatic(bookmarks)
     }
 
-    private func downloadImage(from urlString: String) async -> Data? {
-        await BookService.downloadImage(from: urlString)
-    }
 
     /// 查找或创建标签（委托给 BookService）
     nonisolated private func findOrCreateTag(name: String, modelContext: ModelContext) throws -> Tag {

@@ -3,7 +3,7 @@ import Foundation
 enum BookTextNormalizer {
     static func titleWithoutEditionDecoration(_ value: String) -> String {
         let withoutParenthesizedEdition = value.replacingOccurrences(
-            of: #"[（(\[].*?(新版|版|edition|精装|平装|修订).*?[）)\]]"#,
+            of: #"[（(\[][^（）()\[\]]*?(新版|版|edition|精装|平装|修订)[^（）()\[\]]*?[）)\]]"#,
             with: "",
             options: [.regularExpression, .caseInsensitive]
         )

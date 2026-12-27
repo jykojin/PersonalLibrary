@@ -84,20 +84,27 @@ struct ImportExportView: View {
 
             // MARK: - 存储位置
             Section {
-                ForEach(StorageLocation.allCases, id: \.self) { location in
-                    Button {
-                        if location != storageLocation {
-                            storageLocation = location
-                            showingStorageChangeAlert = true
-                        }
-                    } label: {
-                        HStack {
-                            Label(location.description, systemImage: location.icon)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if location == storageLocation {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.blue)
+                if let config = modelContext.container.configurations.first, !config.isStoredInMemoryOnly {
+                    Text(config.cloudKitContainerIdentifier == nil ? "当前书库仅存储在本机" : "当前书库已配置 iCloud")
+                } else {
+                    Text("当前书库为临时内存存储")
+                }
+                if StorageManager.shared.availableLocations.count > 1 {
+                    ForEach(StorageManager.shared.availableLocations, id: \.self) { location in
+                        Button {
+                            if location != storageLocation {
+                                storageLocation = location
+                                showingStorageChangeAlert = true
+                            }
+                        } label: {
+                            HStack {
+                                Label(location.description, systemImage: location.icon)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if location == storageLocation {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.blue)
+                                }
                             }
                         }
                     }
@@ -105,7 +112,9 @@ struct ImportExportView: View {
             } header: {
                 Text("数据存储位置")
             } footer: {
-                Text("切换存储位置需要重启 App 后生效。iCloud 存储可在多台设备间自动同步数据。")
+                if StorageManager.shared.availableLocations.count > 1 {
+                    Text("选择下次启动时使用的存储方式。")
+                }
             }
 
             // MARK: - 关于
@@ -129,7 +138,7 @@ struct ImportExportView: View {
                 storageLocation = StorageManager.shared.currentLocation
             }
         } message: {
-            Text("将数据存储位置切换为「\(storageLocation.description)」？\n\n切换后需要重启 App 才能生效。已有数据不会自动迁移到新位置。")
+            Text("将数据存储位置切换为「\(storageLocation.description)」？\n\n切换后需要重启 App 才能生效。")
         }
     }
 }

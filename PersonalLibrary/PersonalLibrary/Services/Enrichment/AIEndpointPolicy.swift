@@ -21,6 +21,19 @@ enum AIEndpointPolicyError: Error, Equatable, LocalizedError {
     }
 }
 
+enum PinnedHTTPPurpose {
+    case aiEndpoint
+    case publicCover
+    case catalogCover(CatalogCoverResource)
+
+    var isCover: Bool {
+        switch self {
+        case .aiEndpoint: false
+        case .publicCover, .catalogCover: true
+        }
+    }
+}
+
 enum AIEndpointPolicy {
     private static let trustedVPNFakeIPHosts = Set(
         AIPlatformPreset.allCases
@@ -28,14 +41,14 @@ enum AIEndpointPolicy {
             .compactMap { $0.defaultEndpoint.host?.lowercased() }
     ).union(["api.drand.sh"])
 
-    static func validate(_ endpoint: URL) throws {
+    static func validate(_ endpoint: URL, for purpose: PinnedHTTPPurpose = .aiEndpoint) throws {
         guard endpoint.scheme?.lowercased() == "https" else {
             throw AIEndpointPolicyError.httpsRequired
         }
         guard endpoint.user == nil, endpoint.password == nil else {
             throw AIEndpointPolicyError.credentialsNotAllowed
         }
-        guard !containsUnsupportedQueryItem(endpoint) else {
+        guard purpose.isCover || !containsUnsupportedQueryItem(endpoint) else {
             throw AIEndpointPolicyError.credentialsNotAllowed
         }
         guard endpoint.fragment == nil else {
@@ -43,6 +56,9 @@ enum AIEndpointPolicy {
         }
         guard let host = endpoint.host?.lowercased(), !host.isEmpty else {
             throw AIEndpointPolicyError.missingHost
+        }
+        if case .catalogCover = purpose, !CoverImageDomainPolicy.isAllowed(endpoint.absoluteString) {
+            throw URLError(.unsupportedURL)
         }
         guard !isPrivateOrReserved(host) else {
             throw AIEndpointPolicyError.privateOrReservedHost
@@ -62,14 +78,20 @@ enum AIEndpointPolicy {
         return url
     }
 
-    static func allowsRedirect(from original: URL, to redirected: URL) -> Bool {
-        guard (try? validate(redirected)) != nil else { return false }
+    static func allowsRedirect(from original: URL, to redirected: URL, for purpose: PinnedHTTPPurpose = .aiEndpoint) -> Bool {
+        guard (try? validate(redirected, for: purpose)) != nil else { return false }
+        if purpose.isCover { return true }
         return original.host?.lowercased() == redirected.host?.lowercased()
             && effectivePort(original) == effectivePort(redirected)
     }
 
-    static func validateResolvedAddresses(_ addresses: [String], for host: String) throws {
+    static func validateResolvedAddresses(_ addresses: [String], for host: String,
+                                          purpose: PinnedHTTPPurpose = .aiEndpoint) throws {
         guard !addresses.isEmpty else { throw AIEndpointPolicyError.dnsResolutionFailed }
+        if purpose.isCover {
+            guard addresses.allSatisfy(isPublicCoverAddress) else { throw AIEndpointPolicyError.privateOrReservedHost }
+            return
+        }
         let allowsVPNFakeIP = trustedVPNFakeIPHosts.contains(host.lowercased())
         guard addresses.allSatisfy({ address in
             !isPrivateOrReserved(address.lowercased())
@@ -77,6 +99,22 @@ enum AIEndpointPolicy {
         }) else {
             throw AIEndpointPolicyError.privateOrReservedHost
         }
+    }
+
+    private static func isPublicCoverAddress(_ address: String) -> Bool {
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, address, &ipv4) == 1 {
+            return !isPrivateOrReserved(address) && !address.hasPrefix("192.88.99.")
+        }
+        var ipv6 = in6_addr()
+        guard inet_pton(AF_INET6, address, &ipv6) == 1 else { return false }
+        let bytes = withUnsafeBytes(of: ipv6) { Array($0) }
+        // Global unicast, excluding protocol assignments, documentation and 6to4.
+        return bytes[0] & 0xe0 == 0x20
+            && !(bytes[0] == 0x20 && bytes[1] == 1 && bytes[2] < 2)
+            && !(bytes[0] == 0x20 && bytes[1] == 2)
+            && !(bytes[0] == 0x3f && bytes[1] == 0xff && bytes[2] & 0xf0 == 0)
+            && !isPrivateOrReserved(address)
     }
 
     private static func effectivePort(_ url: URL) -> Int {

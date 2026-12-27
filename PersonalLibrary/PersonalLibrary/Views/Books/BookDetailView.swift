@@ -9,8 +9,11 @@ struct BookDetailView: View {
     @State private var showingEditBook = false
     @State private var showArchiveAlert = false
     @State private var coverImage: UIImage?
-    @State private var notesText: String = ""
-    @State private var notesInitialized = false
+    @State private var coverRevision = 0
+    @State private var displayedCover: BookCoverSnapshot?
+    @State private var clearedCover: BookCoverSnapshot?
+    @State private var notesNeedSave = false
+    @State private var notesSaveFailed = false
     @State private var saveTask: Task<Void, Never>?
 
     private var bookTypeIcon: String {
@@ -44,6 +47,11 @@ struct BookDetailView: View {
 
                 // 备注
                 notesSection
+
+                if let highlights = book.wereadHighlights, !highlights.isEmpty {
+                    descriptionSection(title: "微信读书划线", text: highlights)
+                        .textSelection(.enabled)
+                }
 
                 // 阅读记录
                 readingRecordsSection
@@ -115,12 +123,8 @@ struct BookDetailView: View {
         .sheet(isPresented: $showingEditBook) {
             EditBookView(book: book)
         }
-        .onChange(of: showingEditBook) { _, isShowing in
-            // 编辑页关闭后，封面可能被更新，刷新 @State
-            if !isShowing, let data = book.coverImageData, let img = UIImage(data: data) {
-                coverImage = img
-            }
-        }
+        .onChange(of: showingEditBook) { _, _ in coverRevision += 1 }
+        .onBookCoverChange(book) { coverRevision += 1 }
         .sheet(isPresented: $showingAddRecord) {
             AddReadingRecordView(book: book)
         }
@@ -134,8 +138,8 @@ struct BookDetailView: View {
         } message: {
             Text("取消收藏后，此书将不再显示在藏书列表中。\n你可以通过高级搜索找回并恢复收藏。")
         }
-        .task {
-            await loadCover()
+        .task(id: coverRevision) {
+            if !showingEditBook { await loadCover() }
         }
     }
 
@@ -249,37 +253,27 @@ struct BookDetailView: View {
             Text("备注")
                 .font(.headline)
 
-            TextEditor(text: $notesText)
+            TextEditor(text: Binding(get: { book.notes ?? "" }, set: updateNotes))
                 .frame(minHeight: 80, maxHeight: 200)
                 .padding(8)
                 .background(Color(.systemGray6))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(alignment: .topTrailing) {
-                    Text("\(notesText.count)/5000")
+                    Text("\(book.notes?.count ?? 0) 字")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(8)
                 }
-                .onAppear {
-                    if !notesInitialized {
-                        notesText = book.notes ?? ""
-                        notesInitialized = true
-                    }
-                }
-                .onChange(of: notesText) { _, newValue in
-                    saveTask?.cancel()
-                    saveTask = Task {
-                        try? await Task.sleep(for: .milliseconds(800))
-                        if Task.isCancelled { return }
-                        persistNotes(newValue)
-                    }
-                }
                 .onDisappear {
                     saveTask?.cancel()
-                    persistNotes(notesText)
+                    saveNotesIfNeeded()
                 }
 
-            if notesText.isEmpty {
+            if notesSaveFailed {
+                Button("备注保存失败，点此重试") { saveNotesIfNeeded() }
+                    .font(.caption)
+            }
+            if book.notes?.isEmpty != false {
                 Text("点击上方输入备注...")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
@@ -290,20 +284,27 @@ struct BookDetailView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    /// 保存备注：仅当内容真正变化时写入，且在后台 context 执行，避免阻塞主线程。
-    /// 打开有备注的书时，onAppear 会把 notesText 从 "" 设为备注内容并触发 onChange——
-    /// 这里的"未变化"守卫会拦掉那次无谓保存（这正是"有备注的书一打开就卡"的根源）。
-    private func persistNotes(_ value: String) {
-        let trimmed = String(value.prefix(5000))
-        let newValue: String? = trimmed.isEmpty ? nil : trimmed
-        guard newValue != book.notes else { return }
-        let id = book.persistentModelID
-        let container = modelContext.container
-        Task.detached {
-            let ctx = ModelContext(container)
-            guard let target = ctx.model(for: id) as? Book else { return }
-            target.notes = newValue
-            try? ctx.save()
+    private func updateNotes(_ text: String) {
+        guard text != book.notes ?? "" else { return }
+        book.notes = text.isEmpty ? nil : text
+        notesNeedSave = true
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            saveNotesIfNeeded()
+        }
+    }
+
+    private func saveNotesIfNeeded() {
+        guard notesNeedSave else { return }
+        do {
+            try modelContext.save()
+            notesNeedSave = false
+            notesSaveFailed = false
+        } catch {
+            notesSaveFailed = true
+            AppLogger.error("详情页备注保存失败", category: "Storage")
         }
     }
 
@@ -374,42 +375,54 @@ struct BookDetailView: View {
     // MARK: - 封面加载（@State 驱动，绕过 externalStorage 观察问题）
 
     private func loadCover() async {
-        let cacheKey = "\(book.title)|\(book.author)"
-
-        // 1. 本地 DB 有数据 → 直接解码到 @State
-        if book.hasCoverData, let data = book.coverImageData,
-           let img = UIImage(data: data) {
-            coverImage = img
+        let current = await BookCoverSnapshot.read(for: book)
+        guard !Task.isCancelled else { return }
+        guard let snapshot = current else {
+            coverImage = nil
+            displayedCover = nil
+            return
+        }
+        if let previous = displayedCover, previous.id == snapshot.id, previous.hasLocalCover, !snapshot.hasLocalCover,
+           previous.title == snapshot.title, previous.author == snapshot.author, previous.isbn == snapshot.isbn,
+           previous.doubanURL == snapshot.doubanURL, previous.coverImageURL == snapshot.coverImageURL {
+            clearedCover = snapshot
+        }
+        displayedCover = snapshot
+        if clearedCover == snapshot {
+            coverImage = nil
             return
         }
 
-        // 2. 内存缓存（列表可能已经下载过）
-        if let cached = CoverImageCache.shared.image(for: cacheKey) {
-            coverImage = cached
-            // 顺便持久化到 DB，后续不再需要网络
-            if !book.hasCoverData {
-                book.coverImageData = cached.jpegData(compressionQuality: 0.85)
-                try? modelContext.save()
-            }
-            return
+        let data: Data
+        if let image = snapshot.image {
+            coverImage = image
+            guard !snapshot.hasLocalCover, let cached = snapshot.displayData else { return }
+            data = cached
+        } else {
+            coverImage = nil
+            guard let fetched = await snapshot.download(for: book), !Task.isCancelled,
+                  let image = UIImage(data: fetched) else { return }
+            data = fetched
+            coverImage = image
         }
 
-        // 3. 网络下载（完整 pipeline）
-        let data = await CoverFetchService.shared.fetchCoverThrottled(
-            coverImageURL: book.coverImageURL,
-            isbn: book.isbn,
-            doubanURL: book.doubanURL,
-            title: book.title,
-            author: book.author
-        )
-
-        guard let data, let img = UIImage(data: data) else { return }
-        coverImage = img
-        // 持久化
-        if !book.hasCoverData {
-            book.coverImageData = data
-            try? modelContext.save()
+        // A lookup may finish after an edit or a background save on a different context.
+        let target: Book
+        let context: ModelContext
+        if book.hasChanges || book.modelContext == nil {
+            target = book
+            context = modelContext
+        } else {
+            context = ModelContext(modelContext.container)
+            let id = snapshot.id
+            var query = FetchDescriptor<Book>(predicate: #Predicate { $0.persistentModelID == id })
+            query.fetchLimit = 1
+            guard let saved = try? context.fetch(query).first else { return }
+            target = saved
         }
+        guard !Task.isCancelled, BookCoverSnapshot(target) == snapshot else { return }
+        target.coverImageData = data
+        try? context.save()
     }
 
 }

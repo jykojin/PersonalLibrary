@@ -13,6 +13,7 @@ struct WeReadSyncView: View {
     @State private var isSyncing = false
     @State private var syncCancelled = false
     @State private var syncProgress: WeReadSyncService.SyncProgress?
+    @State private var loginError: String?
     @State private var syncResult: WeReadSyncService.SyncResult?
     @State private var syncTask: Task<Void, Never>?
     @State private var showingLogin = false
@@ -262,9 +263,13 @@ struct WeReadSyncView: View {
         .sheet(isPresented: $showingLogin) {
             WeReadLoginView { cookies in
                 Task {
-                    await webService.setCookies(cookies)
-                    isConnected = true
-                    await performSync()
+                    do {
+                        try await webService.setCookies(cookies)
+                        isConnected = true
+                        await performSync()
+                    } catch {
+                        loginError = error.localizedDescription
+                    }
                 }
             }
         }
@@ -285,10 +290,18 @@ struct WeReadSyncView: View {
                 }
             }
         }
+        .alert("微信读书登录失败", isPresented: .init(
+            get: { loginError != nil }, set: { if !$0 { loginError = nil } }
+        )) {
+            Button("好") { loginError = nil }
+        } message: {
+            Text(loginError ?? "")
+        }
         .alert("断开连接", isPresented: $showingLogoutAlert) {
             Button("取消", role: .cancel) {}
             Button("确认断开", role: .destructive) {
                 Task {
+                    WeReadSyncService.cancelCurrentSync()
                     await activeProvider.disconnect()
                     isConnected = false
                     autoSyncEnabled = false

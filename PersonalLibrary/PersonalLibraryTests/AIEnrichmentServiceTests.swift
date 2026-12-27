@@ -5,6 +5,212 @@ import Testing
 
 @Suite("AI Enrichment Service Tests")
 struct AIEnrichmentServiceTests {
+    @Test("书目格式重试按失败原因修正输出指令，保留原检索问句", arguments: [
+        (#"{"status":"ok","private":"untrusted-test-marker""#, "AI 返回内容不是完整 JSON"),
+        (#"{"status":"ok","identity":{"matched_title":"西方哲学十五讲","matched_author":"张志伟"},"private":"untrusted-test-marker"}"#, "书目回复的资料字段（fields）应为 JSON 对象")
+    ])
+    func repairsFactFormatWithinExistingRetry(response: String, reason: String) async throws {
+        let valid = #"{"status":"ok","identity":{"matched_title":"西方哲学十五讲","matched_author":"张志伟"},"fields":{"publisher":{"value":"北京大学出版社","sources":["[ref_3]"]}}}"#
+        let client = SequencedAICompletionClient(responses: [
+            AICompletionResponse(content: response, usage: .unknown),
+            AICompletionResponse(content: valid, usage: .unknown, searchReferences: ["[ref_3]": "https://research.example/book"])
+        ])
+        let service = AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        let outcome = await service.enrich(draft: BookDraft(title: "西方哲学十五讲", author: "张志伟"), targets: [.publisher])
+
+        #expect(outcome.draft.publisher == "北京大学出版社")
+        let requests = await client.requests
+        try #require(requests.count == 2)
+        #expect(requests[0].messages[1] == requests[1].messages[1])
+        #expect(!requests[0].messages[0].content.contains(reason))
+        #expect(requests[1].messages[0].content.contains(reason))
+        #expect(!requests[1].messages[0].content.contains("untrusted-test-marker"))
+    }
+
+    @Test("书目或出版资料回复无法解析时提示重查相应资料", arguments: [false, true])
+    func invalidBibliographyReplyOffersContentRetry(publicationFollowUp: Bool) async throws {
+        let draft = BookDraft(title: "西方哲学十五讲", author: "张志伟")
+        let incomplete = AICompletionResponse(content: "{", usage: .unknown)
+        let noFields = AICompletionResponse(
+            content: #"{"status":"ok","identity":{"matched_title":"西方哲学十五讲","matched_author":"张志伟"},"fields":{}}"#,
+            usage: .unknown
+        )
+        let client = SequencedAICompletionClient(responses: [publicationFollowUp ? noFields : incomplete, incomplete])
+        let coordinator = EnrichmentCoordinator(
+            metadataLookup: SequentialBookMetadataLookup(sources: []),
+            aiEnricher: AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        )
+        let outcome = await coordinator.enrich(draft, mode: .aiBibliographyOnly, localAuthorDescription: nil)
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome.rebased(on: draft), mode: .aiBibliographyOnly)
+        let subject = publicationFollowUp ? "出版资料" : "书目资料"
+        let stage = try #require(outcome.aiIssues.first?.stage)
+
+        #expect(stage == (publicationFollowUp ? .publication : .facts))
+        #expect(feedback.headline == "AI 返回的\(subject)未通过校验")
+        #expect(feedback.issue == AIEnrichmentContractError.invalidJSON.localizedDescription)
+        #expect(feedback.nextStep == "可点「AI 智能补全」重新查询\(subject)。")
+        #expect(!feedback.showsConfigurationLink)
+    }
+
+    @MainActor
+    @Test("出版补查和简介开始前，表单已能显示先前核实的书目字段")
+    func publishesAcceptedFactsBeforeNextRequest() async {
+        let first = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"publisher":{"value":"示例出版社","sources":["https://research.example/books/1"]}}}"#
+        let second = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"price":{"value":"48 元","sources":["https://research.example/books/1"]}}}"#
+        let client = SequencedAICompletionClient(responses: [
+            AICompletionResponse(content: first, usage: .unknown),
+            AICompletionResponse(content: second, usage: .unknown),
+            AICompletionResponse(content: validIntroductionJSON(), usage: .unknown)
+        ])
+        var latest: BookDraft?
+        var beforePublication: BookDraft?
+        var beforeIntroduction: BookDraft?
+        let service = AIEnrichmentService(
+            client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"),
+            onVerifiedFacts: { latest = $0 },
+            onProgress: { message in
+                if message.contains("补查出版资料") { beforePublication = latest }
+                if message.contains("正在撰写简介") { beforeIntroduction = latest }
+            }
+        )
+        let outcome = await service.enrich(
+            draft: BookDraft(title: "示例图书", author: "示例作者"),
+            targets: [.publisher, .price, .aiIntroduction]
+        )
+
+        #expect(beforePublication?.publisher == "示例出版社")
+        #expect(beforePublication?.price == nil)
+        #expect(beforeIntroduction?.publisher == "示例出版社")
+        #expect(beforeIntroduction?.price == "48 元")
+        #expect(beforeIntroduction?.aiIntroduction == nil)
+        #expect(outcome.draft.aiIntroduction != nil)
+        #expect(await client.requests.count == 3)
+    }
+
+    @MainActor
+    @Test("简介等待期间停止，会填入预览中的书目资料")
+    func stoppingDuringIntroductionReturnsPreviewedFacts() async throws {
+        let json = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"publisher":{"value":"示例出版社","sources":["https://research.example/books/1"]}}}"#
+        let client = FirstResponseThenDelayedClient(factResponse: json)
+        let draft = BookDraft(title: "示例图书", author: "示例作者")
+        var preview: EnrichmentFactsPreview?
+        let service = AIEnrichmentService(
+            client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"),
+            onVerifiedFacts: { preview = EnrichmentFactsPreview(EnrichmentOutcome(originalDraft: draft, draft: $0), for: draft, pageText: "") }
+        )
+        let task = Task { await service.enrich(draft: draft, targets: [.publisher, .aiIntroduction]) }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while await client.requestCount < 2, clock.now < deadline { await Task.yield() }
+        let started = await client.requestCount
+        task.cancel()
+        let outcome = await task.value
+
+        #expect(started == 2)
+        #expect(preview?.fields.first?.value == "示例出版社")
+        #expect(outcome.status == .cancelled)
+        #expect(outcome.draft.publisher == preview?.fields.first?.value)
+        #expect(outcome.evidence[.publisher]?.count == 1)
+        #expect(outcome.draft.aiIntroduction == nil)
+    }
+
+    @Test("书名或作者缺失时，AI 检索问句用 ISBN 和已有书目信息定位版本", arguments: [
+        ("", "", "9787516125250"),
+        (" \n", "未知作者", "978-7-5161-2525-0"),
+        ("问道", "", "9787516125250"),
+        ("", "林泰", "9787516125250")
+    ])
+    func searchesByISBNWithIncompleteBookIdentity(title: String, author: String, isbn: String) async throws {
+        let json = #"{"status":"ok","identity":{"matched_title":"问道","matched_author":"林泰 / 冯虞章","matched_isbn":"9787516125250"},"fields":{"publisher":{"value":"中国社会科学出版社","sources":["[ref_1]"]}}}"#
+        let client = SequencedAICompletionClient(responses: [
+            AICompletionResponse(content: json, usage: .unknown, searchReferences: [
+                "[ref_1]": "https://book.douban.com/subject/25891443/"
+            ])
+        ])
+        let service = AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        let outcome = await service.enrich(draft: BookDraft(title: title, author: author, isbn: isbn), targets: [.publisher])
+
+        let requests = await client.requests
+        let query = try #require(requests.first?.messages.last { $0.role == "user" }?.content)
+        let contract = try #require(requests.first?.messages.first { $0.role == "system" }?.content)
+        #expect(query.contains("9787516125250"))
+        #expect(!query.contains("《无》"))
+        #expect(!query.contains("作者无"))
+        #expect(!query.contains("未知作者"))
+        if title == "问道" { #expect(query.contains(title)) }
+        if author == "林泰" { #expect(query.contains(author)) }
+        if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            #expect(contract.contains(#""title":"""#))
+        }
+        if author.isEmpty || author == "未知作者" {
+            #expect(contract.contains(#""author":"""#))
+        }
+        #expect(outcome.draft.publisher == "中国社会科学出版社")
+    }
+
+    @Test("从仅有 ISBN 的表单补全时，即使没有可回填的书名，也能采用同版的出版社和简介")
+    func appliesVerifiedIntroductionAfterPartialISBNLookup() async throws {
+        let identity = #"{"matched_title":"问道","matched_author":"林泰 / 冯虞章","matched_isbn":"7516125253"}"#
+        let source = "https://book.douban.com/subject/25891443/"
+        let facts = #"{"status":"ok","identity":\#(identity),"fields":{"publisher":{"value":"中国社会科学出版社","sources":["[ref_1]"]}}}"#
+        let followUp = #"{"status":"ok","identity":\#(identity),"fields":{}}"#
+        let introduction = """
+        {"status":"ok","identity":\(identity),"sources":["\(source)"],"sections":[
+          {"kind":"overview","heading":"书名中的问题","content":"《问道》关注改革开放以来的社会思潮与青年思想政治教育。"},
+          {"kind":"analysis","heading":"如何理解副标题","content":"副标题给出的时间范围是改革开放以来。"},
+          {"kind":"experience","heading":"带着问题阅读","content":"阅读时可以留意书中如何界定社会思潮。"},
+          {"kind":"recommendations","heading":"从哪里读起","content":"关心青年教育的读者可以从目录选取感兴趣的主题。"}
+        ]}
+        """
+        let client = SequencedAICompletionClient(responses: [
+            AICompletionResponse(content: facts, usage: .unknown, searchReferences: ["[ref_1]": source]),
+            AICompletionResponse(content: followUp, usage: .unknown, searchReferences: [:]),
+            AICompletionResponse(content: introduction, usage: .unknown)
+        ])
+        let coordinator = EnrichmentCoordinator(
+            metadataLookup: SequentialBookMetadataLookup(sources: []),
+            aiEnricher: AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        )
+        let draft = BookDraft(title: "", author: "", isbn: "9787516125250")
+        let outcome = await coordinator.enrich(draft, mode: .aiOnly, localAuthorDescription: nil)
+        let applied = try #require(draft.applyingFormOutcome(outcome, pageText: ""))
+        let form = EnrichmentFormResult(outcome: outcome, applied: applied)
+
+        #expect(form.filledFields == ["出版社", "AI简介"])
+        #expect(form.issue == nil)
+        #expect(applied.draft.publisher == "中国社会科学出版社")
+        #expect(applied.draft.aiIntroduction?.contains("《问道》") == true)
+        #expect(applied.draft.title.isEmpty)
+    }
+
+    @Test("书目和简介均能指出冲突字段，不回显书名、作者或 ISBN", arguments: [
+        ("另一本书", "示例作者", "9787108036681", "书名不一致"),
+        ("示例图书", "其他作者", "9787108036681", "作者不一致"),
+        ("另一本书", "其他作者", "9787108036681", "书名和作者均不一致"),
+        ("示例图书", "示例作者", "9787559860774", "ISBN 不一致"),
+        ("示例图书", "示例作者", "", "缺少可核验的 ISBN")
+    ])
+    func bothStagesReportOnlyMismatchedFields(title: String, author: String, isbn: String, reason: String) async {
+        let json = #"{"status":"ok","identity":{"matched_title":"\#(title)","matched_author":"\#(author)","matched_isbn":"\#(isbn)"},"fields":{},"sections":[]}"#
+        let response = AICompletionResponse(content: json, usage: .unknown)
+        let service = AIEnrichmentService(
+            client: SequencedAICompletionClient(responses: [response, response]),
+            config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        )
+        let draft = BookDraft(title: "示例图书", author: "示例作者", isbn: "9787108036681")
+        let outcome = await service.enrich(draft: draft, targets: [.translator, .aiIntroduction])
+
+        #expect(outcome.draft == draft)
+        #expect(outcome.issues.map(\.stage) == [.facts, .introduction])
+        #expect(outcome.issues.allSatisfy { $0.reason == "身份不匹配：\(reason)" && $0.recovery == .checkBookIdentity })
+        let comparisons = outcome.issues.compactMap(\.comparison)
+        #expect(comparisons.count == 2)
+        #expect(comparisons.first == comparisons.last)
+        #expect(!outcome.status.displayText.contains(title))
+        #expect(!outcome.status.displayText.contains(author))
+        #expect(!outcome.status.displayText.contains("978"))
+    }
+
     @Test("事实检索问题与合同规则分离以避免搜索被 JSON 示例带偏")
     func factSearchSeparatesQueryFromContract() async throws {
         let response = #"{"status":"ok","identity":{"matched_title":"南怀瑾的最后100天","matched_author":"王国平","matched_isbn":"9787559860774"},"fields":{}}"#
@@ -33,9 +239,10 @@ struct AIEnrichmentServiceTests {
         }
     }
 
+    @MainActor
     @Test("简介成功不掩盖出版补查的身份或 JSON 失败", arguments: [
         (#"{"status":"ok""#, "AI 返回内容不是完整 JSON"),
-        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "身份不匹配：书名和作者均不一致：库内《示例图书》/示例作者，AI 核实为《另一本书》/其他作者")
+        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "身份不匹配：书名和作者均不一致")
     ])
     func introductionSuccessPreservesPublicationFailure(response: String, error: String) async {
         let empty = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{}}"#
@@ -44,23 +251,31 @@ struct AIEnrichmentServiceTests {
             AICompletionResponse(content: response, usage: .unknown),
             AICompletionResponse(content: validIntroductionJSON(), usage: .unknown)
         ])
-        let service = AIEnrichmentService(client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        var stages: [String] = []
+        let service = AIEnrichmentService(
+            client: client, config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"),
+            onProgress: { stages.append($0) }
+        )
 
         let outcome = await service.enrich(
             draft: BookDraft(title: "示例图书", author: "示例作者"),
             targets: [.publishDate, .aiIntroduction]
         )
 
-        #expect(outcome.status == .validationRejected(error))
+        #expect(outcome.status == .validationRejected("补查出版资料：\(error)"))
         #expect(outcome.draft.publishDate == nil)
         #expect(outcome.draft.aiIntroduction != nil)
         #expect(outcome.evidence[.aiIntroduction] == [URL(string: "https://research.example/books/1")!])
         #expect(await client.requests.count == 3)
+        #expect(stages.count == 3)
+        #expect(stages.first?.contains("缺失的书目信息") == true)
+        #expect(stages.dropFirst().first?.contains("补查出版资料") == true)
+        #expect(stages.last?.contains("撰写简介") == true)
     }
 
     @Test("补充检索的身份或 JSON 错误仍作为验证失败返回", arguments: [
         (#"{"status":"ok""#, "AI 返回内容不是完整 JSON"),
-        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "身份不匹配：书名和作者均不一致：库内《示例图书》/示例作者，AI 核实为《另一本书》/其他作者")
+        (#"{"status":"ok","identity":{"matched_title":"另一本书","matched_author":"其他作者"},"fields":{}}"#, "身份不匹配：书名和作者均不一致")
     ])
     func publicationFollowUpDoesNotHideInvalidResponses(response: String, error: String) async {
         let empty = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{}}"#
@@ -73,7 +288,7 @@ struct AIEnrichmentServiceTests {
 
         let outcome = await service.enrich(draft: draft, targets: [.publishDate])
 
-        #expect(outcome.status == .validationRejected(error))
+        #expect(outcome.status == .validationRejected("补查出版资料：\(error)"))
         #expect(outcome.draft == draft)
         #expect(await client.requests.count == 2)
     }
@@ -150,7 +365,7 @@ struct AIEnrichmentServiceTests {
 
         let outcome = await service.enrich(draft: draft, targets: [.totalPages, .price])
 
-        #expect(outcome.status == .validationRejected("AI 返回字段未通过证据或格式验证"))
+        #expect(outcome.status == .validationRejected("核实书目：1 项资料缺少有效来源"))
         #expect(outcome.draft == draft)
         #expect(outcome.rejections[.totalPages] == "缺少有效来源")
         let requests = await client.requests
@@ -248,21 +463,24 @@ struct AIEnrichmentServiceTests {
         #expect(outcome.tokenUsage.total == 260)
         #expect(AIEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome.status))
         let presentation = EnrichmentOutcome(originalDraft: draft, draft: outcome.draft, aiStatus: outcome.status)
-        #expect(presentation.aiIssueDescription == nil)
+        #expect(EnrichmentFormResult(outcome: presentation, applied: presentation).headline.contains("已匹配"))
         #expect(await client.requests.count == 2)
     }
 
-    @Test("事实检索返回错误状态时不伪装成未找到")
-    func modelReportedFactErrorIsNotNotFound() async {
-        let unavailable = #"{"status":"error","identity":{"matched_title":"人生问答","matched_author":"成庆","matched_isbn":"9787547330135"},"fields":{}}"#
+    @Test("书目检索区分未核实版本和异常状态，均保留两次核验并跳过写入", arguments: [
+        ("unverified", "联网资料不足，无法核实这本书的版本"),
+        ("error", "AI 未按约定返回可验证结果")
+    ])
+    func reportsUnverifiedBookVersionSeparatelyFromUnexpectedStatus(status: String, reason: String) async {
+        let unavailable = #"{"status":"\#(status)","identity":{"matched_title":null,"matched_author":null,"matched_isbn":null},"fields":{"translator":null}}"#
         let client = SequencedAICompletionClient(responses: [
             AICompletionResponse(content: unavailable, usage: .unknown),
             AICompletionResponse(content: unavailable, usage: .unknown)
         ])
-        let service = AIEnrichmentService(
-            client: client,
-            config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
-        )
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: client, config: config)
 
         let outcome = await service.enrich(
             draft: BookDraft(
@@ -273,7 +491,9 @@ struct AIEnrichmentServiceTests {
             targets: [.translator]
         )
 
-        #expect(outcome.status == .validationRejected("AI 未按约定返回可验证结果"))
+        #expect(outcome.status == .validationRejected("核实书目：\(reason)"))
+        #expect(outcome.draft.translator == nil)
+        #expect(outcome.evidence.isEmpty)
         #expect(outcome.rejections.isEmpty)
         #expect(await client.requests.count == 2)
     }
@@ -596,9 +816,10 @@ struct AIEnrichmentServiceTests {
 
         #expect(await client.requests.count == 1)
         #expect(outcome.draft.aiIntroduction == nil)
-        let expected = AIIntroductionValidationError
-            .identityMismatch("书名不一致：库内《示例图书》，AI 核实为《另一本书》").localizedDescription
-        #expect(outcome.status == .validationRejected(expected))
+        let expected = "身份不匹配：书名不一致"
+        #expect(outcome.status == .validationRejected("生成 AI 简介：\(expected)"))
+        #expect(outcome.issues == [.init(stage: .introduction, reason: expected, recovery: .checkBookIdentity,
+                                        comparison: .init(kind: .title, current: "示例图书", candidate: "另一本书"))])
         #expect(outcome.rejections[.aiIntroduction] == expected)
         #expect(outcome.tokenUsage == AITokenUsage(input: 10, output: 5, total: 15))
     }
@@ -616,8 +837,10 @@ struct AIEnrichmentServiceTests {
 
         let outcome = await service.enrich(draft: draft, targets: [.translator])
 
-        let expected = "身份不匹配：书名不一致：库内《示例图书》，AI 核实为《另一本书》"
-        #expect(outcome.status == .validationRejected(expected))
+        let expected = "身份不匹配：书名不一致"
+        #expect(outcome.status == .validationRejected("核实书目：\(expected)"))
+        #expect(outcome.issues == [.init(stage: .facts, reason: expected, recovery: .checkBookIdentity,
+                                        comparison: .init(kind: .title, current: "示例图书", candidate: "另一本书"))])
         #expect(outcome.rejections[.translator] == "未采用：书籍身份核验未通过")
         #expect(outcome.draft == draft)
     }
@@ -636,7 +859,7 @@ struct AIEnrichmentServiceTests {
             targets: [.publisher, .aiIntroduction]
         )
 
-        #expect(outcome.status == .fatalFailure("API Key 或权限无效"))
+        #expect(outcome.status == .fatalFailure("核实书目：平台未接受身份凭证（HTTP 401），请检查 API Key"))
         #expect(outcome.draft == draft)
         #expect(await client.requestCount == 1)
     }
@@ -697,7 +920,7 @@ struct AIEnrichmentServiceTests {
             targets: [.aiIntroduction]
         )
 
-        #expect(outcome.status == .fatalFailure("请求过于频繁，请稍后重试"))
+        #expect(outcome.status == .fatalFailure("生成 AI 简介：请求过于频繁（HTTP 429），请稍后重试"))
         #expect(await client.requestCount == 1)
     }
 
@@ -749,7 +972,7 @@ struct AIEnrichmentServiceTests {
             targets: [.aiIntroduction]
         )
 
-        #expect(outcome.status == .retryableFailure("无法解析接口地址的主机名"))
+        #expect(outcome.status == .retryableFailure("生成 AI 简介：无法解析接口地址的主机名"))
         #expect(await client.requestCount == 1)
     }
 
@@ -856,7 +1079,7 @@ private actor SequencedAICompletionClient: AICompletionClient {
         requests.append(request)
         guard !responses.isEmpty else {
             Issue.record("AI 请求超出测试约定的次数")
-            throw AIClientError.invalidResponse
+            throw AIClientError.missingChoices
         }
         return responses.removeFirst()
     }

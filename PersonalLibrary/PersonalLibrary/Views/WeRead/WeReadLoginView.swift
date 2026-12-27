@@ -87,6 +87,12 @@ struct WeReadWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.stopPolling()
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+    }
+
     // MARK: - Coordinator
 
     class Coordinator: NSObject, WKNavigationDelegate {
@@ -95,8 +101,6 @@ struct WeReadWebView: UIViewRepresentable {
         private var hasLoggedIn = false
         private var isCheckingLogin = false  // 防止竞态条件
 
-        /// 允许的域名白名单
-        private let allowedHosts = ["weread.qq.com", "open.weixin.qq.com", "wx.qq.com"]
 
         init(parent: WeReadWebView) {
             self.parent = parent
@@ -114,6 +118,11 @@ struct WeReadWebView: UIViewRepresentable {
             }
         }
 
+        func stopPolling() {
+            hasLoggedIn = true
+            pollingTimer?.invalidate()
+        }
+
         private func checkLoginStatus(webView: WKWebView) {
             // 防止竞态：上次检查还没完成时跳过
             guard !isCheckingLogin else { return }
@@ -124,18 +133,9 @@ struct WeReadWebView: UIViewRepresentable {
                 defer { self.isCheckingLogin = false }
                 guard !self.hasLoggedIn else { return }
 
-                let wereadCookies = cookies.filter { $0.domain.contains("weread.qq.com") }
-                let hasSkey = wereadCookies.contains { $0.name == "wr_skey" }
-                let hasVid = wereadCookies.contains { $0.name == "wr_vid" }
-
-                if hasSkey && hasVid {
+                if let cookieString = WeReadLoginPolicy.sessionHeader(from: cookies) {
                     self.hasLoggedIn = true
                     self.pollingTimer?.invalidate()
-
-                    // 构造 cookie 字符串
-                    let cookieString = wereadCookies
-                        .map { "\($0.name)=\($0.value)" }
-                        .joined(separator: "; ")
 
                     DispatchQueue.main.async {
                         self.parent.onLoginSuccess(cookieString)
@@ -150,8 +150,8 @@ struct WeReadWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView,
                      didReceive challenge: URLAuthenticationChallenge,
                      completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-            guard let host = challenge.protectionSpace.host.lowercased() as String?,
-                  allowedHosts.contains(where: { host.hasSuffix($0) }) else {
+            guard WeReadLoginPolicy.allows(scheme: challenge.protectionSpace.protocol,
+                                           host: challenge.protectionSpace.host, port: challenge.protectionSpace.port) else {
                 // 非白名单域名，拒绝连接
                 completionHandler(.cancelAuthenticationChallenge, nil)
                 return
@@ -164,14 +164,12 @@ struct WeReadWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let host = navigationAction.request.url?.host?.lowercased(),
-               allowedHosts.contains(where: { host.hasSuffix($0) }) {
-                decisionHandler(.allow)
-            } else if navigationAction.request.url?.scheme == "about" {
-                decisionHandler(.allow)  // 允许 about:blank
-            } else {
-                decisionHandler(.cancel)  // 阻止跳转到非白名单域名
-            }
+            decisionHandler(WeReadLoginPolicy.allowsNavigation(navigationAction.request.url) ? .allow : .cancel)
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            decisionHandler(WeReadLoginPolicy.allowsNavigation(navigationResponse.response.url) ? .allow : .cancel)
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {

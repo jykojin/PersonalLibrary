@@ -140,7 +140,7 @@ struct AISettingsView: View {
                         .foregroundStyle(message.hasPrefix("已") || message.hasPrefix("连接成功") ? .green : .red)
                 }
             } footer: {
-                Text("AI 补全和微信读书自动生成 AI简介会调用所选平台并消耗 token。书名、作者、已有简介以及可能的评分和备注会作为调研原料发送给该平台。\(AIResearchSourceValidator.verificationDisclaimer)")
+                Text("AI 补全和微信读书自动生成 AI简介会调用所选平台并消耗 token。发送的资料包括书名、作者和已有图书简介。评分、备注和微信读书划线均不随请求发送。\(AIResearchSourceValidator.verificationDisclaimer)")
             }
         }
         .navigationTitle("AI 智能补全")
@@ -304,6 +304,8 @@ struct AISettingsView: View {
             message = "连接成功，已验证联网能力并安全保存"
         } catch is CancellationError {
             return
+        } catch let error as AISearchCapabilityProbeError {
+            message = "联网检测未通过：\(error.localizedDescription)"
         } catch {
             message = "连接失败：\(error.localizedDescription)"
         }

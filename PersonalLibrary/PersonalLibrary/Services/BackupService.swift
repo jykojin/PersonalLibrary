@@ -1,4 +1,8 @@
 import Foundation
+import CoreData
+import SwiftData
+import SQLite3
+import ZIPFoundation
 
 /// 备份信息
 struct BackupInfo: Identifiable {
@@ -25,15 +29,12 @@ struct BackupInfo: Identifiable {
 /// 备份错误
 enum BackupError: LocalizedError {
     case databaseNotFound
-    case backupFailed(String)
     case restoreFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .databaseNotFound:
             return "找不到数据库文件"
-        case .backupFailed(let reason):
-            return "备份失败：\(reason)"
         case .restoreFailed(let reason):
             return "恢复失败：\(reason)"
         }
@@ -41,18 +42,145 @@ enum BackupError: LocalizedError {
 }
 
 /// 数据库备份与恢复服务
-/// 备份：复制数据库到本地备份目录，通过分享面板让用户存到 iCloud Drive / Files
-/// 恢复：通过文件选择器从任意位置导入备份文件
+/// 备份分享单个一致快照，恢复时先校验独立副本，下次冷启动才切换活动书库。
 final class BackupService {
     static let shared = BackupService()
 
     /// 数据库文件名（与 ModelConfiguration name 一致）
     private let dbFileName = "PersonalLibrary.store"
 
-    private init() {}
+    private let databaseURL: URL
+    private let backupDirectory: URL
 
-    /// SQLite WAL 边车文件路径（`<file>-wal`）。备份与恢复共用同一推导规则，
-    /// 避免只备份不恢复导致 WAL 里未合并的改动静默丢失。
+    init(
+        databaseURL: URL = ModelConfiguration("PersonalLibrary").url,
+        backupDirectory: URL = URL.documentsDirectory.appendingPathComponent("Backups")
+    ) {
+        self.databaseURL = databaseURL
+        self.backupDirectory = backupDirectory
+    }
+
+    private struct Selection: Codable {
+        var active: UUID?
+        var pending: UUID?
+    }
+
+    private static let selectionLock = NSLock()
+    private static var restoresInProgress = Set<UUID>()
+    private var automaticSyncs: [UUID: Task<Void, Never>] = [:]
+    private(set) var restoreStartupError: Error?
+    static let restorePrepared = Notification.Name("LibraryRestorePrepared")
+    private var baseDirectory: URL { databaseURL.deletingLastPathComponent() }
+    private var selectionURL: URL { baseDirectory.appendingPathComponent("PersonalLibrary.selection") }
+    private var restoredLibraries: URL { baseDirectory.appendingPathComponent("RestoredLibraries") }
+
+    private func directory(for generation: UUID) -> URL {
+        restoredLibraries.appendingPathComponent(generation.uuidString)
+    }
+
+    /// 重新核对当前磁盘库。注册自动任务、写完成时间与恢复发布共用这把锁。
+    func withActiveLibrary(_ container: ModelContainer, perform: () -> Void) {
+        Self.selectionLock.withLock {
+            guard let config = container.configurations.first, !config.isStoredInMemoryOnly,
+                  let selection = try? readSelection(), selection.pending == nil,
+                  let active = try? store(for: selection.active),
+                  active.standardizedFileURL == config.url.standardizedFileURL else { return }
+            perform()
+        }
+    }
+
+    @MainActor
+    func runAutomaticSync(in container: ModelContainer, sync: @escaping @MainActor () async -> Void) async {
+        let id = UUID()
+        var registered: Task<Void, Never>?
+        withActiveLibrary(container) {
+            let task = Task { if !Task.isCancelled { await sync() } }
+            automaticSyncs[id] = task
+            registered = task
+        }
+        guard let registered else { return }
+        defer { _ = Self.selectionLock.withLock { automaticSyncs.removeValue(forKey: id) } }
+        await withTaskCancellationHandler {
+            await registered.value
+        } onCancel: {
+            registered.cancel()
+        }
+    }
+
+    private func store(for generation: UUID?) throws -> URL {
+        guard let generation else { return databaseURL }
+        let url = directory(for: generation).appendingPathComponent(Self.archiveRoot).appendingPathComponent(dbFileName)
+        guard FileManager.default.fileExists(atPath: url.path) else { throw BackupError.databaseNotFound }
+        return url
+    }
+
+    private func readSelection() throws -> Selection {
+        do {
+            return try JSONDecoder().decode(Selection.self, from: Data(contentsOf: selectionURL))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return Selection()
+        }
+    }
+
+    private func writeSelection(_ selection: Selection) throws {
+        try JSONEncoder().encode(selection).write(to: selectionURL, options: .atomic)
+    }
+
+    /// 在锁内，且仅在活动库已正常打开后，回收中断恢复留下的代次。
+    private func removeAbandonedRestores(keeping selection: Selection) {
+        let fm = FileManager.default
+        let attributes: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func isDirectory(_ url: URL) -> Bool {
+            guard let info = try? url.resourceValues(forKeys: attributes) else { return false }
+            return info.isDirectory == true && info.isSymbolicLink != true
+        }
+        guard isDirectory(restoredLibraries),
+              let children = try? fm.contentsOfDirectory(at: restoredLibraries,
+                                                          includingPropertiesForKeys: Array(attributes)) else { return }
+        for child in children {
+            guard let id = UUID(uuidString: child.lastPathComponent), child.lastPathComponent == id.uuidString,
+                  id != selection.active, id != selection.pending, !Self.restoresInProgress.contains(id),
+                  isDirectory(child), let names = try? fm.contentsOfDirectory(atPath: child.path) else { continue }
+            let root = child.appendingPathComponent(Self.archiveRoot)
+            guard isDirectory(root) else { continue }
+            if Set(names) != [Self.archiveRoot, Self.restoreMarker] {
+                // 旧版本没有标记，只有可识别的私家书藏恢复结构才属于可清理范围。
+                guard names == [Self.archiveRoot], let contents = try? fm.contentsOfDirectory(atPath: root.path),
+                      contents.isEmpty || contents.contains(dbFileName) else { continue }
+            }
+            try? fm.removeItem(at: child)
+        }
+    }
+
+    func openForLaunch(_ open: (URL) throws -> ModelContainer) throws -> ModelContainer {
+        try Self.selectionLock.withLock {
+            var selection = try readSelection()
+            guard let pending = selection.pending else {
+                let active = try open(store(for: selection.active))
+                removeAbandonedRestores(keeping: selection)
+                return active
+            }
+            let old = selection.active
+            do {
+                let restored = try open(store(for: pending))
+                let activated = Selection(active: pending, pending: nil)
+                try writeSelection(activated)
+                removeAbandonedRestores(keeping: activated)
+                return restored
+            } catch {
+                restoreStartupError = error
+                let original = try open(store(for: old))
+                selection.pending = nil
+                // 取消待恢复标记写入失败时保留两个目录，下次启动可继续恢复。
+                if (try? writeSelection(selection)) != nil {
+                    removeAbandonedRestores(keeping: selection)
+                }
+                return original
+            }
+        }
+    }
+
+    /// 旧版备份可能在主文件旁附带 SQLite WAL。
     static func walSidecarURL(for url: URL) -> URL {
         url.deletingLastPathComponent()
             .appendingPathComponent(url.lastPathComponent + "-wal")
@@ -62,108 +190,138 @@ final class BackupService {
 
     /// 创建备份，返回备份文件 URL（用于分享面板）
     func createBackup() async throws -> BackupInfo {
-        let dbURL = try getDatabaseURL()
-        let backupDir = getLocalBackupDirectory()
+        let database = try Self.selectionLock.withLock { try store(for: readSelection().active) }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: database.path) else { throw BackupError.databaseNotFound }
+        let staging = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let snapshot = staging.appendingPathComponent(Self.archiveRoot)
+        try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
 
-        // 生成带时间戳的备份文件名
+        // 由 Core Data 处理活动写入、WAL 和外部二进制附件。
+        let coordinator = NSPersistentStoreCoordinator(managedObjectModel: NSManagedObjectModel())
+        try coordinator.replacePersistentStore(
+            at: snapshot.appendingPathComponent(dbFileName),
+            destinationOptions: [NSSQLitePragmasOption: ["journal_mode": "DELETE"]],
+            withPersistentStoreFrom: database, type: .sqlite
+        )
+        let draft = staging.appendingPathComponent("backup.plbackup")
+        try fm.zipItem(at: snapshot, to: draft)
+        let now = Date()
+        let directory = backupDirectory
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
-        let timestamp = formatter.string(from: Date())
-        let backupFileName = "PersonalLibrary_\(timestamp).plbackup"
-        let destinationURL = backupDir.appendingPathComponent(backupFileName)
-
-        // 使用 NSFileCoordinator 安全复制数据库文件
-        let coordinator = NSFileCoordinator()
-        var coordinatorError: NSError?
-        var copyError: Error?
-
-        coordinator.coordinate(readingItemAt: dbURL, options: .withoutChanges, error: &coordinatorError) { safeURL in
-            do {
-                try FileManager.default.copyItem(at: safeURL, to: destinationURL)
-            } catch {
-                copyError = error
-            }
-        }
-
-        if let error = coordinatorError {
-            throw BackupError.backupFailed(error.localizedDescription)
-        }
-        if let error = copyError {
-            throw BackupError.backupFailed(error.localizedDescription)
-        }
-
-        // 同时复制 WAL 文件（如果存在）：WAL 里可能有尚未合并进主库的改动，
-        // 只备份主文件会丢掉这部分。恢复时由 restoreBackup 一并复制回去。
-        let walURL = Self.walSidecarURL(for: dbURL)
-        if FileManager.default.fileExists(atPath: walURL.path) {
-            let walDest = Self.walSidecarURL(for: destinationURL)
-            try? FileManager.default.copyItem(at: walURL, to: walDest)
-        }
-
-        // 获取备份文件大小
-        let attrs = try FileManager.default.attributesOfItem(atPath: destinationURL.path)
-        let fileSize = attrs[.size] as? Int64 ?? 0
-
-        return BackupInfo(url: destinationURL, date: Date(), fileSize: fileSize)
+        let name = "PersonalLibrary_\(formatter.string(from: now))_\(UUID().uuidString.prefix(8)).plbackup"
+        let destination = directory.appendingPathComponent(name)
+        let size = try draft.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        try fm.moveItem(at: draft, to: destination)
+        return BackupInfo(url: destination, date: now, fileSize: Int64(size))
     }
 
-    /// 从备份文件恢复数据库
+    private static let archiveRoot = "Library-v1"
+    private static let restoreMarker = ".personal-library-restore"
+
+    /// 新归档与旧 SQLite 备份都在独立目录读取、迁移并验证。
     func restoreBackup(from sourceURL: URL) async throws {
-        let dbURL = try getDatabaseURL()
-        let dbDir = dbURL.deletingLastPathComponent()
-
-        // 确保有权限访问文件
-        guard sourceURL.startAccessingSecurityScopedResource() else {
-            throw BackupError.restoreFailed("无法访问备份文件")
+        let generation = UUID()
+        let directory = directory(for: generation)
+        let store = directory.appendingPathComponent(Self.archiveRoot).appendingPathComponent(dbFileName)
+        let fm = FileManager.default
+        _ = Self.selectionLock.withLock { Self.restoresInProgress.insert(generation) }
+        var published = false
+        defer {
+            if !published { try? fm.removeItem(at: directory) }
+            _ = Self.selectionLock.withLock { Self.restoresInProgress.remove(generation) }
         }
-        defer { sourceURL.stopAccessingSecurityScopedResource() }
+        try fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: directory.appendingPathComponent(Self.restoreMarker))
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
 
-        let coordinator = NSFileCoordinator()
-        var coordinatorError: NSError?
-        var restoreError: Error?
-
-        coordinator.coordinate(
-            writingItemAt: dbURL,
-            options: .forReplacing,
-            error: &coordinatorError
-        ) { safeURL in
-            do {
-                let fm = FileManager.default
-
-                // 删除现有数据库文件
-                let existingFiles = try fm.contentsOfDirectory(at: dbDir, includingPropertiesForKeys: nil)
-                for file in existingFiles where file.lastPathComponent.hasPrefix("PersonalLibrary.store") {
-                    try fm.removeItem(at: file)
+        var error: NSError?
+        var read: Result<Void, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: sourceURL, options: [], error: &error) { url in
+            read = Result {
+                if let archive = try? Archive(url: url, accessMode: .read, pathEncoding: nil) {
+                    try Self.extract(archive, from: url, into: directory)
+                } else {
+                    try fm.copyItem(at: url, to: store)
+                    let wal = Self.walSidecarURL(for: url)
+                    if fm.fileExists(atPath: wal.path) {
+                        try fm.copyItem(at: wal, to: Self.walSidecarURL(for: store))
+                    }
                 }
-
-                // 复制备份文件到数据库位置
-                try fm.copyItem(at: sourceURL, to: safeURL)
-
-                // 一并恢复 WAL 边车文件：备份时写出了 `<name>.plbackup-wal`，
-                // 若不复制回来，WAL 里未合并进主库的改动就会静默丢失。
-                // 用户只分享/挑选了主文件时该文件不存在，跳过即可（主库自身是完整的）。
-                let sourceWAL = Self.walSidecarURL(for: sourceURL)
-                if fm.fileExists(atPath: sourceWAL.path) {
-                    let destWAL = Self.walSidecarURL(for: safeURL)
-                    try? fm.removeItem(at: destWAL)
-                    try? fm.copyItem(at: sourceWAL, to: destWAL)
-                }
-            } catch {
-                restoreError = error
             }
         }
+        if let error { throw error }
+        guard let read else { throw BackupError.restoreFailed("未能读取所选文件") }
+        try read.get()
+        try Self.validate(store: store)
 
-        if let error = coordinatorError {
-            throw BackupError.restoreFailed(error.localizedDescription)
+        let running = try Self.selectionLock.withLock {
+            var selection = try readSelection()
+            selection.pending = generation
+            try writeSelection(selection)
+            published = true
+            return Array(automaticSyncs.values)
         }
-        if let error = restoreError {
-            throw BackupError.restoreFailed(error.localizedDescription)
+        for task in running { task.cancel() }
+    }
+
+    private static func extract(_ archive: Archive, from source: URL, into directory: URL) throws {
+        // v1 使用无压缩归档，提取的总字节数不能超过文件本身。
+        let bytes = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        var remaining = UInt64(bytes)
+        for entry in archive {
+            let names = entry.path.split(separator: "/", omittingEmptySubsequences: false)
+            guard names.first == Substring(archiveRoot),
+                  names.dropLast().allSatisfy({ !$0.isEmpty }),
+                  names.allSatisfy({ $0 != "." && $0 != ".." }),
+                  !entry.path.contains("\0"), entry.type != .symlink, !entry.isCompressed,
+                  entry.uncompressedSize <= remaining else {
+                throw BackupError.restoreFailed("无效的书库归档")
+            }
+            remaining -= entry.uncompressedSize
+            let output = directory.appendingPathComponent(entry.path)
+            guard try archive.extract(entry, to: output) == entry.checksum else {
+                throw BackupError.restoreFailed("备份文件校验失败")
+            }
         }
+    }
+
+    private static func validate(store: URL) throws {
+        // 空文件会被 Core Data 初始化为新库，须先验证文件头。
+        let handle = try FileHandle(forReadingFrom: store)
+        defer { try? handle.close() }
+        guard try handle.read(upToCount: 16) == Data("SQLite format 3\0".utf8) else {
+            throw BackupError.restoreFailed("文件不完整，或不是书库备份")
+        }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        guard sqlite3_open_v2(store.path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw BackupError.restoreFailed("无法读取备份数据库")
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, "PRAGMA quick_check", -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW,
+              let row = sqlite3_column_text(statement, 0), String(cString: row) == "ok",
+              sqlite3_step(statement) == SQLITE_DONE else {
+            throw BackupError.restoreFailed("备份数据库完整性校验失败")
+        }
+        let metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(type: .sqlite, at: store)
+        guard let entities = metadata[NSStoreModelVersionHashesKey] as? [String: Data],
+              entities["Book"] != nil else {
+            throw BackupError.restoreFailed("数据库不属于私人图书馆")
+        }
+        let restored = try StorageManager.openDiskContainer(at: store, cloud: .none)
+        _ = try ModelContext(restored).fetchCount(FetchDescriptor<Book>())
     }
 
     /// 获取本地备份列表
     func listLocalBackups() -> [BackupInfo] {
-        let backupDir = getLocalBackupDirectory()
+        let backupDir = backupDirectory
         let fm = FileManager.default
 
         guard let contents = try? fm.contentsOfDirectory(
@@ -191,51 +349,5 @@ final class BackupService {
 
         // 也删除关联的 WAL 文件
         try? FileManager.default.removeItem(at: Self.walSidecarURL(for: backup.url))
-    }
-
-    // MARK: - Private
-
-    /// 获取本地备份目录
-    private func getLocalBackupDirectory() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let backupDir = docs.appendingPathComponent("Backups")
-
-        if !FileManager.default.fileExists(atPath: backupDir.path) {
-            try? FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
-        }
-
-        return backupDir
-    }
-
-    /// 获取 SwiftData 数据库文件 URL
-    private func getDatabaseURL() throws -> URL {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            throw BackupError.databaseNotFound
-        }
-
-        let fm = FileManager.default
-
-        // 直接路径
-        let dbURL = appSupport.appendingPathComponent(dbFileName)
-        if fm.fileExists(atPath: dbURL.path) {
-            return dbURL
-        }
-
-        // 也检查 default.store（SwiftData 默认名）
-        let defaultURL = appSupport.appendingPathComponent("default.store")
-        if fm.fileExists(atPath: defaultURL.path) {
-            return defaultURL
-        }
-
-        // 递归搜索 Application Support 下的 .store 文件
-        if let enumerator = fm.enumerator(at: appSupport, includingPropertiesForKeys: nil) {
-            while let fileURL = enumerator.nextObject() as? URL {
-                if fileURL.pathExtension == "store" {
-                    return fileURL
-                }
-            }
-        }
-
-        throw BackupError.databaseNotFound
     }
 }

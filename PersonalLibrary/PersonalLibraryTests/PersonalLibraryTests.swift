@@ -1,8 +1,46 @@
 import Foundation
 import Testing
 import SwiftData
+import SwiftUI
 import UIKit
 @testable import PersonalLibrary
+
+@Suite("详情页备注持久化")
+@MainActor
+struct DetailNoteTests {
+    @Test("查看并退出保留整篇旧长备注")
+    func viewingPreservesLongNote() async throws {
+        let config = ModelConfiguration(isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: Book.self, configurations: config)
+        let context = container.mainContext
+        let book = Book(title: "长备注样本", author: "样本作者")
+        let original = String(repeating: "记", count: 5_005) + "末尾"
+        book.notes = original
+        context.insert(book)
+        try context.save()
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: BookDetailView(book: book).modelContainer(container))
+        window.rootViewController = host
+        window.isHidden = false
+        host.view.layoutIfNeeded()
+        // 等待编辑器装入原文，覆盖自动保存的延时以及退出时的保存。
+        try await Task.sleep(for: .seconds(1))
+        func editor(in view: UIView) -> UITextView? {
+            if let text = view as? UITextView { return text }
+            return view.subviews.lazy.compactMap { editor(in: $0) }.first
+        }
+        let textView = try #require(editor(in: host.view))
+        #expect(textView.text == original)
+        window.rootViewController = nil
+        window.isHidden = true
+        try await Task.sleep(for: .milliseconds(250))
+        let saved = try ModelContext(container).fetch(FetchDescriptor<Book>()).first?.notes
+        #expect(saved?.count == original.count)
+        #expect(saved?.hasSuffix("末尾") == true)
+    }
+}
 
 // MARK: - Book Model Tests
 
@@ -492,8 +530,8 @@ struct ExcelExportTests {
     @Test("AI简介往返保留")
     @MainActor
     func bookIntroductionRoundTrip() async throws {
-        let book = Book(title: "欧洲史话", author: "枫落白衣", isbn: "9787000000002")
-        book.bookIntroduction = "《欧洲史话》是由枫落白衣创作或编著的历史著作。\n\n内容概览\n略。"
+        let book = Book(title: "样本历史读物", author: "样本作者甲", isbn: "9787000000002")
+        book.bookIntroduction = "《样本历史读物》是由样本作者甲创作或编著的历史著作。\n\n内容概览\n略。"
 
         let imported = try await roundTrip([book])
         let r = try #require(imported.first)
@@ -563,9 +601,9 @@ struct ExcelExportTests {
         #expect(filled.publisher == "出版社0")
     }
 
-    @Test("columnHeaders 包含32列")
+    @Test("划线列追加在旧版表头之后")
     func columnHeadersCount() {
-        #expect(ExcelImportExportService.columnHeaders.count == 32)
+        #expect(ExcelImportExportService.columnHeaders.count == 33)
         // 第 32 列（索引 31）= AF 列，与外部整理 AI简介 时用的列序一致
         #expect(ExcelImportExportService.columnHeaders[31] == "AI简介")
         #expect(ExcelImportExportService.columnHeaders[0] == "序号")
@@ -601,47 +639,18 @@ private final class SampleResourceLocator {}
 @Suite("Excel Import Tests")
 struct ExcelImportTests {
 
-    @Test("导入私家书藏xlsx文件")
-    func importFromXlsx() async throws {
-        // 本地放一个测试用 xlsx 到 /tmp/test_import.xlsx 即可运行此测试，
-        // 文件不存在时下方会自动跳过。
-        let possiblePaths = [
-            "/tmp/test_import.xlsx"
-        ]
-
-        var fileData: Data?
-        for path in possiblePaths {
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
-                fileData = data
-                break
-            }
-        }
-
-        guard let data = fileData else {
-            return  // 测试文件不可用时跳过
-        }
-
-        let schema = Schema([Book.self, Bookshelf.self, PersonalLibrary.Tag.self, ReadingRecord.self, ImportRecord.self])
-        let config = ModelConfiguration(isStoredInMemoryOnly: true)
-        let container = try ModelContainer(for: schema, configurations: [config])
-        let context = ModelContext(container)
-
-        let service = ExcelImportExportService()
-        let result = try await service.importBooks(data: data, modelContext: context)
-
-        #expect(result.successCount > 0, "应该至少成功导入一本书")
-
-        let descriptor = FetchDescriptor<Book>(sortBy: [SortDescriptor(\Book.addedDate)])
-        let books = try context.fetch(descriptor)
-        #expect(books.count == result.successCount)
-
-        if let first = books.first {
-            #expect(!first.title.isEmpty)
-            #expect(!first.author.isEmpty)
-        }
+    @Test("文件导入在独立 context 完成后可从书库读回")
+    @MainActor
+    func fileImportPersistsInRequestedLibrary() async throws {
+        let file = try #require(Bundle(for: SampleResourceLocator.self).url(forResource: "sample", withExtension: "xlsx"))
+        let container = try ModelContainer(for: Book.self, configurations: .init(isStoredInMemoryOnly: true))
+        let result = try await ExcelImportExportService().importBooks(from: file, container: container)
+        #expect(result.successCount == 1)
+        let saved = try container.mainContext.fetch(FetchDescriptor<Book>())
+        #expect(saved.map(\.title) == ["样本书甲"])
     }
 
-    @Test("导入仓库内 sample.xlsx（44 本有效书，尾部空行被正确跳过）")
+    @Test("导入仅含合成书目的 sample.xlsx，忽略空行")
     func importSampleXlsx() async throws {
         // sample.xlsx 作为资源打包进 test bundle（见 project.yml）
         let url = try #require(
@@ -658,19 +667,14 @@ struct ExcelImportTests {
         let service = ExcelImportExportService()
         let result = try await service.importBooks(data: data, modelContext: context)
 
-        // 文件含 44 本真实书籍 + 2761 行尾部空行（仅 AE 列空值）。
-        // 空行无书名应被跳过，不计入成功也不计入失败。
-        #expect(result.successCount == 44, "应导入 44 本，实际 \(result.successCount)，失败 \(result.failedCount)")
-        #expect(result.failedCount == 0, "不应有失败行，错误样例：\(result.errors.prefix(3))")
-
-        // 验证首本书字段（按加入时间排序，第一条是《权力与荣耀》）
+        try #require(result.successCount == 1)
+        #expect(result.failedCount == 0)
         let books = try context.fetch(FetchDescriptor<Book>())
-        let target = books.first { $0.title == "权力与荣耀" }
-        let first = try #require(target, "应能找到《权力与荣耀》")
-        #expect(first.author == "[英] 乔纳森·威尔逊")
-        #expect(first.translator == "董风云")
-        #expect(first.publisher == "社会科学文献出版社")
-        #expect(first.isbn == "9787522872995")
+        let book = try #require(books.first)
+        #expect(book.title == "样本书甲" && book.author == "样本作者")
+        #expect(book.translator == "样本译者")
+        #expect(book.publisher == "样本出版社")
+        #expect(book.isbn == "9787000000001")
     }
 
     @Test("Excel 点号出版日期按年月导入")
@@ -701,7 +705,7 @@ struct ExcelImportTests {
     @MainActor
     func legacyIntroHeaderStillImported() async throws {
         // 造一份 0.64 之前的导出：第 32 列表头叫「书籍介绍」而不是「AI介绍」
-        var legacyHeaders = ExcelImportExportService.columnHeaders
+        var legacyHeaders = Array(ExcelImportExportService.columnHeaders.prefix(32))
         legacyHeaders[31] = "书籍介绍"
         var row = [String](repeating: "", count: legacyHeaders.count)
         row[1] = "旧格式书"
@@ -1724,17 +1728,29 @@ struct WeReadSyncUpdateStrategyTests {
 
 /// Mock WeReadDataSource for testing sync enrichment behavior
 actor MockWeReadDataSource: WeReadDataSource {
+    nonisolated let usesBookmarkPolling: Bool
+    let generation: @Sendable () -> UUID?
+    nonisolated var authorizationGeneration: UUID? { generation() }
+    init(usesBookmarkPolling: Bool = false, generation: @escaping @Sendable () -> UUID? = { nil }) {
+        self.usesBookmarkPolling = usesBookmarkPolling
+        self.generation = generation
+    }
     var books: [WeReadImportItem] = []
     var enrichResults: [String: WeReadEnrichResult] = [:]
     var bookmarkResults: [String: [WeReadBookmark]] = [:]
     var notebookCounts: [String: Int]?  // nil = 不支持 notebooks（Web 模式行为）
     var enrichCallCount = 0
     var bookmarkCallCount = 0
+    var confirmedShelf: WeReadShelfSnapshot?
     var enrichHook: (@Sendable (String) async -> Void)?
     /// 可配置连接状态：让"未连接"场景无需删共享 Keychain 即可测试
     var connected = true
 
     func setBooks(_ items: [WeReadImportItem]) { books = items }
+    func setShelf(_ snapshot: WeReadShelfSnapshot) { confirmedShelf = snapshot }
+    func fetchShelfSnapshot() -> WeReadShelfSnapshot {
+        confirmedShelf ?? WeReadShelfSnapshot(items: books)
+    }
     func setEnrichResults(_ results: [String: WeReadEnrichResult]) { enrichResults = results }
     func setBookmarks(_ bm: [String: [WeReadBookmark]]) { bookmarkResults = bm }
     func setNotebookCounts(_ counts: [String: Int]?) { notebookCounts = counts }
@@ -1844,10 +1860,10 @@ struct WeReadSyncEnrichmentTests {
 
         // Book A 有划线
         let bookA = allBooks.first(where: { $0.title == "Book A" })
-        #expect(bookA?.notes?.contains("划线A") == true)
+        #expect(bookA?.wereadHighlights?.contains("划线A") == true)
         // Book B 无划线，notes 仍为 nil
         let bookB = allBooks.first(where: { $0.title == "Book B" })
-        #expect(bookB?.notes == nil)
+        #expect(bookB?.wereadHighlights == nil)
     }
 
     @Test("已有wereadEnrichedDate的书不重复处理")
@@ -2145,8 +2161,8 @@ struct SmartFillPlatformBookTests {
         //
         // 由于 performSmartFill 是 View 的私有方法无法直接测试，
         // 我们验证 isWereadUserImported 的逻辑判断正确性
-        let book = Book(title: "启功给你讲书法", author: "启功", bookType: .ebook)
-        book.wereadBookId = "25789624"
+        let book = Book(title: "样本书法读物", author: "样本作者乙", bookType: .ebook)
+        book.wereadBookId = "example-weread-4"
         book.isWereadUserImported = false  // 平台书
         book.bookDescription = "这是一本书法书"  // 有简介
         // authorDescription 为 nil — 但不应去外部搜索
@@ -3350,6 +3366,58 @@ struct BackgroundContextPerformanceTests {
 @Suite("AppLogger Tests", .serialized)
 struct AppLoggerTests {
 
+    @Test("AI 计时日志显示固定阶段、尝试次数与耗时，隐藏动态内容")
+    func enrichmentTimingsPreserveDiagnosticPrivacy() {
+        let privateText = UUID().uuidString
+        let duration = AIEnrichmentTimingLog.elapsed(.milliseconds(1250))
+        for (stage, name) in [(AIEnrichmentStage.facts, "核实书目"), (.publication, "补查出版资料"), (.introduction, "生成 AI 简介")] {
+            let message = AIEnrichmentTimingLog.attempt(stage, number: 2)
+                + " 失败 耗时=" + duration + " 原因=\(privateText)"
+            #expect(message.sanitized == "[\(name) #2] 失败 耗时=1250ms 原因=‹已隐藏›")
+        }
+        #expect(AIEnrichmentTimingLog.total(.milliseconds(1250)).sanitized == "AI补全结束 总耗时=1250ms")
+    }
+
+    @Test("全新安装默认仅记录警告和错误")
+    func freshInstallUsesNormalMode() throws {
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        #expect(AppLogger.mode(in: defaults) == .normal)
+        defaults.set(AppLogger.Mode.verbose.rawValue, forKey: "AppLogger_mode")
+        #expect(AppLogger.mode(in: defaults) == .verbose)
+    }
+
+    @Test("警告日志在预览和导出时不包含动态书目内容")
+    func redactsLibraryDataInDiagnostics() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let documents = root.appendingPathComponent("Documents")
+        let logger = FileLogger(caches: root.appendingPathComponent("Caches"), documents: documents, temporary: root)
+        let privateMarker = UUID().uuidString
+        logger.log("书目保存测试 \(privateMarker)", level: .warning, category: "Test")
+        let content = logger.mergedContent()
+        #expect(content.contains("[WARN][Test] 书目保存测试"))
+        #expect(!content.contains(privateMarker))
+        #expect(logger.logFiles.allSatisfy { !$0.path.hasPrefix(documents.path + "/") })
+    }
+
+    @Test("升级删除旧版原始日志，保留用户文件")
+    func cleansOnlyLegacyDiagnostics() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = root.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let original = Data("私密测试书目".utf8)
+        for name in ["app.log", "app.1.log", "user.log"] {
+            try original.write(to: legacy.appendingPathComponent(name))
+        }
+        let export = root.appendingPathComponent("PersonalLibrary_logs_20260101_010203.txt")
+        try original.write(to: export)
+        let logger = FileLogger(caches: root.appendingPathComponent("Caches"), documents: root, temporary: root)
+        #expect(logger.mergedContent().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: export.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: legacy.path) == ["user.log"])
+    }
+
     @Test("AppLogger.Level 比较顺序正确")
     func levelOrdering() {
         #expect(AppLogger.Level.debug < .info)
@@ -3379,23 +3447,18 @@ struct AppLoggerTests {
     func fileLoggerConfig() {
         // FileLogger.shared 应该能正常初始化
         let files = FileLogger.shared.logFiles
-        // 启动时至少有 app.log
-        #expect(files.count >= 1)
+        #expect(files.allSatisfy { $0.pathExtension == "log" })
     }
 
     @Test("FileLogger 写入后可读取内容")
     func fileLoggerWriteAndRead() {
-        let marker = "TEST_MARKER_\(UUID().uuidString)"
-        FileLogger.shared.log(marker)
-        // 等待异步写入
-        Thread.sleep(forTimeInterval: 0.1)
-        let content = FileLogger.shared.mergedContent()
-        #expect(content.contains(marker))
+        FileLogger.shared.log("Synthetic file logger test")
+        #expect(FileLogger.shared.mergedContent().contains("Synthetic file logger test"))
     }
 
     @Test("FileLogger totalSize 返回正数")
     func fileLoggerTotalSize() {
-        // 至少有 launch separator
+        FileLogger.shared.log("Synthetic size test")
         #expect(FileLogger.shared.totalSize > 0)
     }
 
@@ -4025,7 +4088,7 @@ struct CoverImageProcessorTests {
 
 @Suite("Book hasCoverData Threshold Tests")
 struct BookCoverThresholdTests {
-    @Test("nil / 38字节 / <1KB 视为无封面；≥1KB 视为有封面")
+    @Test("nil 和无法解码的小数据视为无封面，大数据延后到展示时解码")
     func threshold() {
         let book = Book(title: "T", author: "A")
         book.coverImageData = nil
@@ -4127,7 +4190,7 @@ struct WeReadIncrementalBookmarkSyncTests {
         let verify = ModelContext(container)
         let saved = try verify.fetch(FetchDescriptor<Book>()).first { $0.wereadBookId == "wr_x" }
         #expect(saved?.wereadBookmarkCount == 5, "应记录新的划线数")
-        #expect(saved?.notes?.contains("新划线1") == true)
+        #expect(saved?.wereadHighlights?.contains("新划线1") == true)
     }
 
     @Test("划线数未变：跳过划线拉取（降成本）")
@@ -4140,6 +4203,7 @@ struct WeReadIncrementalBookmarkSyncTests {
         book.wereadBookId = "wr_y"
         book.wereadEnrichedDate = Date()
         book.wereadBookmarkCount = 5
+        book.wereadHighlights = "已同步的五条划线"
         context.insert(book)
         try context.save()
 
@@ -4681,7 +4745,7 @@ struct TagMaintenanceTests {
         b2.tags = [t3]
         try context.save()
 
-        let removed = TagMaintenance.mergeDuplicateTags(in: context)
+        let removed = try TagMaintenance.mergeDuplicateTags(in: context)
 
         #expect(removed == 2)
         let tags = try context.fetch(FetchDescriptor<PersonalLibrary.Tag>())
@@ -4707,7 +4771,7 @@ struct TagMaintenanceTests {
         context.insert(t1); context.insert(t2)
         try context.save()
 
-        let removed = TagMaintenance.mergeDuplicateTags(in: context)
+        let removed = try TagMaintenance.mergeDuplicateTags(in: context)
 
         #expect(removed == 1)
         let tags = try context.fetch(FetchDescriptor<PersonalLibrary.Tag>())
@@ -4726,7 +4790,7 @@ struct TagMaintenanceTests {
         context.insert(PersonalLibrary.Tag(name: "绝版"))
         try context.save()
 
-        let removed = TagMaintenance.mergeDuplicateTags(in: context)
+        let removed = try TagMaintenance.mergeDuplicateTags(in: context)
 
         #expect(removed == 0)
         let tags = try context.fetch(FetchDescriptor<PersonalLibrary.Tag>())
@@ -4744,7 +4808,7 @@ struct TagMaintenanceTests {
         context.insert(tag)
         try context.save()
 
-        let removed = TagMaintenance.mergeDuplicateTags(in: context)
+        let removed = try TagMaintenance.mergeDuplicateTags(in: context)
 
         // 没有删除任何标签（因为只有一个）
         #expect(removed == 0)
@@ -5128,20 +5192,20 @@ struct BookIntroductionSeedTests {
     @Test("按微信读书ID匹配并写入，其他字段不动")
     func matchByWereadId() throws {
         let context = try makeContext()
-        let book = Book(title: "欧洲史话", author: "枫落白衣")
-        book.wereadBookId = "3110069640"
+        let book = Book(title: "样本历史读物", author: "样本作者甲")
+        book.wereadBookId = "example-weread-0"
         context.insert(book)
 
         let result = BookIntroductionSeeder.backfill(
-            [entry(title: "改过的书名", author: "改过的作者", wereadId: "3110069640", intro: "介绍A")],
+            [entry(title: "改过的书名", author: "改过的作者", wereadId: "example-weread-0", intro: "介绍A")],
             into: context
         )
 
         #expect(result.updated == 1)
         #expect(result.unmatched == 0)
         #expect(book.bookIntroduction == "介绍A")
-        #expect(book.title == "欧洲史话")
-        #expect(book.author == "枫落白衣")
+        #expect(book.title == "样本历史读物")
+        #expect(book.author == "样本作者甲")
     }
 
     @Test("缺微信读书ID时按 ISBN 匹配")
@@ -5245,31 +5309,11 @@ struct BookIntroductionSeedTests {
         #expect(book.bookIntroduction == nil)
     }
 
-    @Test("decode 容忍缺失的 isbn / wereadId / author 字段")
-    func decodeTolerantOfMissingKeys() throws {
-        let json = """
-        [{"title":"甲","author":"乙","intro":"介绍1"},\
-        {"title":"丙","isbn":"9787000000000","wereadId":"123","intro":"介绍2"}]
-        """
-        let entries = try BookIntroductionSeeder.decode(Data(json.utf8))
-
-        #expect(entries.count == 2)
-        #expect(entries[0].isbn == nil)
-        #expect(entries[0].wereadId == nil)
-        #expect(entries[0].intro == "介绍1")
-        #expect(entries[1].author == nil)
-        #expect(entries[1].isbn == "9787000000000")
-        #expect(entries[1].wereadId == "123")
-    }
-
-    @Test("用随包真实 seed 回填：微信读书ID 与 ISBN 两级键都能命中，且不动无关书")
-    func realSeedBackfillsMatchingBooks() throws {
-        let url = try #require(BookIntroductionSeeder.seedURL())
-        let entries = try BookIntroductionSeeder.decode(Data(contentsOf: url))
-
-        // 从真实 seed 里动态挑样本，避免把用户数据硬编码进测试
-        let viaWeread = try #require(entries.first { $0.wereadId != nil })
-        let viaISBN = try #require(entries.first { $0.wereadId == nil && $0.isbn != nil })
+    @Test("导入的简介按微信读书 ID 或 ISBN 匹配，保留无关书")
+    func importedEntriesBackfillMatchingBooks() throws {
+        let viaWeread = entry(wereadId: "sample-1", intro: "样本甲简介")
+        let viaISBN = entry(isbn: "9787000000001", intro: "样本乙简介")
+        let entries = [viaWeread, viaISBN, entry(title: "目录之外", author: "样本作者", intro: "样本丙简介")]
 
         let context = try makeContext()
         let wereadBook = Book(title: "书名故意不一致A", author: "作者故意不一致A")
@@ -5286,23 +5330,13 @@ struct BookIntroductionSeedTests {
         #expect(isbnBook.bookIntroduction == viaISBN.intro)
         #expect(unrelated.bookIntroduction == nil)
         #expect(result.updated == 2)
-        #expect(result.unmatched > 0, "库里只有 3 本，绝大多数 seed 条目应为未匹配")
+        #expect(result.unmatched == 1)
         #expect(try context.fetch(FetchDescriptor<Book>()).count == 3, "回填不得新增书籍")
     }
 
-    @Test("随包 seed 资源存在且可解析，条目都带介绍和至少一个匹配键")
-    func bundledSeedResourceIsValid() throws {
-        let url = try #require(
-            BookIntroductionSeeder.seedURL(),
-            "app bundle 中找不到 BookIntroductionSeed.json"
-        )
-        let entries = try BookIntroductionSeeder.decode(Data(contentsOf: url))
-
-        #expect(entries.count > 2000, "seed 条数异常：\(entries.count)")
-        #expect(entries.allSatisfy { !$0.intro.isEmpty })
-        #expect(entries.allSatisfy { $0.wereadId != nil || $0.isbn != nil || $0.title != nil })
-        // 生成脚本已把导出里的 "34" 空值占位过滤掉
-        #expect(entries.allSatisfy { $0.isbn != "34" && $0.wereadId != "34" })
+    @Test("应用包不包含私人简介目录")
+    func applicationDoesNotShipPrivateCatalog() {
+        #expect(Bundle.main.url(forResource: "BookIntroductionSeed", withExtension: "json") == nil)
     }
 }
 
@@ -5360,13 +5394,13 @@ struct IntroductionImportTests {
     func parsesWereadIdKey() async throws {
         let context = try makeContext()
         let existing = Book(title: "书名不一致", author: "作者不一致")
-        existing.wereadBookId = "3110069640"
+        existing.wereadBookId = "example-weread-0"
         context.insert(existing)
 
-        let data = try makeXLSX([("欧洲史话", "枫落白衣", "", "3110069640", "有声书的 AI介绍")])
+        let data = try makeXLSX([("样本历史读物", "样本作者甲", "", "example-weread-0", "有声书的 AI介绍")])
         let entries = try await ExcelImportExportService().parseIntroductionEntries(data: data)
         let entry = try #require(entries.first)
-        #expect(entry.wereadId == "3110069640")
+        #expect(entry.wereadId == "example-weread-0")
 
         let result = BookIntroductionSeeder.backfill(entries, into: context)
         #expect(result.updated == 1)

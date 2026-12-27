@@ -24,12 +24,9 @@ enum EnrichmentBatchPolicy {
             return book.bookType == .paper
                 && book.needsEnrichment
                 && book.lastEnrichmentDate == nil
-        case .aiOnly:
+        case .aiOnly, .aiBibliographyOnly, .aiIntroductionOnly:
             return book.lastAIEnrichmentDate == nil
-                && !BookDraft(book: book).missingFields.isEmpty
-        case .aiIntroductionOnly:
-            return book.lastAIEnrichmentDate == nil
-                && BookDraft(book: book).missingFields.contains(.aiIntroduction)
+                && !mode.aiTargets(in: BookDraft(book: book).missingFields).isEmpty
         }
     }
 
@@ -74,15 +71,24 @@ enum MetadataEnrichmentAttemptPolicy {
 struct EnrichmentManualCommitMarkers: Equatable, Sendable {
     private(set) var shouldRecordMetadataCompletion = false
     private(set) var shouldRecordAICompletion = false
+    private var attemptedAIFields: Set<EnrichmentField> = []
+    private var identity: BookDraft.Identity?
 
-    mutating func record(_ outcome: EnrichmentOutcome, mode: EnrichmentMode) {
+    func forDraft(_ draft: BookDraft) -> Self {
+        identity == draft.identity ? self : Self()
+    }
+
+    mutating func record(_ outcome: EnrichmentOutcome, mode: EnrichmentMode, original: BookDraft? = nil) {
+        self = forDraft(original ?? outcome.originalDraft)
+        identity = outcome.draft.identity
         guard outcome.termination == .completed else { return }
         if mode == .full,
            MetadataEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome) {
             shouldRecordMetadataCompletion = true
         }
         if AIEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome.aiStatus) {
-            shouldRecordAICompletion = true
+            attemptedAIFields.formUnion(mode.aiTargets(in: outcome.originalDraft.missingFields))
+            shouldRecordAICompletion = outcome.draft.missingFields.isSubset(of: attemptedAIFields)
         }
     }
 }
@@ -101,7 +107,8 @@ enum EnrichmentBatchCommit {
            MetadataEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome) {
             book.lastEnrichmentDate = completedAt
         }
-        if AIEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome.aiStatus) {
+        if AIEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome.aiStatus),
+           mode != .aiBibliographyOnly || !outcome.draft.missingFields.contains(.aiIntroduction) {
             book.lastAIEnrichmentDate = completedAt
         }
     }
@@ -117,8 +124,8 @@ enum EnrichmentBookPersistence {
         for id: PersistentIdentifier,
         mode: EnrichmentMode,
         in container: ModelContainer
-    ) -> EnrichmentBookSnapshot? {
-        guard let book = activeBook(for: id, in: container),
+    ) throws -> EnrichmentBookSnapshot? {
+        guard let book = try activeBook(for: id, in: ModelContext(container)),
               EnrichmentBatchPolicy.isCandidate(book, mode: mode) else {
             return nil
         }
@@ -129,7 +136,7 @@ enum EnrichmentBookPersistence {
         for id: PersistentIdentifier,
         in container: ModelContainer
     ) -> EnrichmentBookSnapshot? {
-        guard let book = activeBook(for: id, in: container) else { return nil }
+        guard let book = try? activeBook(for: id, in: ModelContext(container)) else { return nil }
         return snapshot(of: book)
     }
 
@@ -141,12 +148,13 @@ enum EnrichmentBookPersistence {
         completedAt: Date = Date()
     ) throws -> EnrichmentOutcome? {
         let context = ModelContext(container)
-        guard let book = fetchBook(for: id, in: context),
-              !book.isArchived else {
+        guard let book = try activeBook(for: id, in: context) else {
             return nil
         }
 
-        let rebased = outcome.rebased(on: BookDraft(book: book))
+        let current = BookDraft(book: book)
+        guard current.hasSameBookIdentity(as: outcome.originalDraft) else { return nil }
+        let rebased = outcome.rebased(on: current)
         EnrichmentBatchCommit.apply(rebased, to: book, mode: mode, completedAt: completedAt)
         try context.save()
         return rebased
@@ -159,12 +167,13 @@ enum EnrichmentBookPersistence {
         completedAt: Date = Date()
     ) throws -> EnrichmentOutcome? {
         let context = ModelContext(container)
-        guard let book = fetchBook(for: id, in: context),
-              !book.isArchived else {
+        guard let book = try activeBook(for: id, in: context) else {
             return nil
         }
 
-        let rebased = outcome.rebased(on: BookDraft(book: book))
+        let current = BookDraft(book: book)
+        guard current.hasSameBookIdentity(as: outcome.originalDraft) else { return nil }
+        let rebased = outcome.rebased(on: current)
         rebased.apply(to: book)
         if rebased.termination == .completed,
            AIEnrichmentAttemptPolicy.shouldRecordCompletion(for: rebased.aiStatus) {
@@ -176,10 +185,13 @@ enum EnrichmentBookPersistence {
 
     private static func activeBook(
         for id: PersistentIdentifier,
-        in container: ModelContainer
-    ) -> Book? {
-        let context = ModelContext(container)
-        guard let book = fetchBook(for: id, in: context),
+        in context: ModelContext
+    ) throws -> Book? {
+        var descriptor = FetchDescriptor<Book>(
+            predicate: #Predicate { $0.persistentModelID == id }
+        )
+        descriptor.fetchLimit = 1
+        guard let book = try context.fetch(descriptor).first,
               !book.isArchived else {
             return nil
         }
@@ -192,26 +204,17 @@ enum EnrichmentBookPersistence {
             isWereadUserImported: book.isWereadUserImported
         )
     }
-
-    private static func fetchBook(
-        for id: PersistentIdentifier,
-        in context: ModelContext
-    ) -> Book? {
-        var descriptor = FetchDescriptor<Book>(
-            predicate: #Predicate { $0.persistentModelID == id }
-        )
-        descriptor.fetchLimit = 1
-        return try? context.fetch(descriptor).first
-    }
 }
 
 struct EnrichmentBatchSummary: Equatable, Sendable {
     let totalCount: Int
     private(set) var completedCount = 0
-    private(set) var successCount = 0
+    private(set) var savedBookCount = 0
     private(set) var noDataCount = 0
     private(set) var failureCount = 0
     private(set) var validationRejectedCount = 0
+    private(set) var skippedCount = 0
+    private(set) var cancelledCount = 0
     private(set) var lastIssue: String?
     private var tokenUsage = AITokenUsage.accumulator
 
@@ -219,47 +222,66 @@ struct EnrichmentBatchSummary: Equatable, Sendable {
     var outputTokens: Int? { tokenUsage.output }
     var totalTokens: Int? { tokenUsage.total }
 
+    private var countMessage: String {
+        "已处理 \(completedCount)/\(totalCount) 本，已更新书库 \(savedBookCount) 本\n"
+            + "无新增 \(noDataCount)，失败 \(failureCount)，核验未通过 \(validationRejectedCount)，跳过 \(skippedCount)"
+            + (cancelledCount == 0 ? "" : "，已停止 \(cancelledCount)")
+    }
+
     var progressMessage: String {
-        "已处理 \(completedCount)/\(totalCount)，成功 \(successCount)，无资料 \(noDataCount)，失败 \(failureCount)，验证拒绝 \(validationRejectedCount)\n"
-            + "累计 Token：输入 \(tokenText(tokenUsage.input))，输出 \(tokenText(tokenUsage.output))，总计 \(tokenText(tokenUsage.total))"
+        countMessage + "\n累计 Token：输入 \(tokenText(tokenUsage.input))，输出 \(tokenText(tokenUsage.output))，总计 \(tokenText(tokenUsage.total))"
     }
 
     mutating func record(_ outcome: EnrichmentOutcome) {
-        completedCount += 1
-        if outcome.aiStatus != .notAttempted {
-            tokenUsage.add(outcome.tokenUsage)
-        }
+        countProcessed(outcome)
+        if !outcome.changedFields.isEmpty { savedBookCount += 1 }
         let statuses = [outcome.aiStatus] + outcome.sourceReports.map(\.status)
 
-        if let failure = statuses.first(where: Self.isFailure) {
+        if outcome.termination == .cancelled || statuses.contains(.cancelled) {
+            cancelledCount += 1
+        } else if let failure = statuses.first(where: Self.isFailure) {
             failureCount += 1
             lastIssue = failure.displayText
         } else if let rejection = statuses.first(where: Self.isValidationRejected) {
             validationRejectedCount += 1
             lastIssue = rejection.displayText
-        } else if !outcome.changedFields.isEmpty {
-            successCount += 1
-        } else {
+        } else if let rejection = outcome.rejectionDetails.first {
+            validationRejectedCount += 1
+            lastIssue = "\(rejection.fieldName)：\(rejection.reason)"
+        } else if outcome.changedFields.isEmpty {
             noDataCount += 1
         }
     }
 
+    mutating func recordSkipped(_ outcome: EnrichmentOutcome? = nil) {
+        countProcessed(outcome)
+        skippedCount += 1
+    }
+
+    mutating func recordStorageFailure(_ outcome: EnrichmentOutcome? = nil, reason: String) {
+        countProcessed(outcome)
+        failureCount += 1
+        lastIssue = (outcome == nil ? "读取书库失败。" : "更新书库失败。") + reason
+    }
+
+    private mutating func countProcessed(_ outcome: EnrichmentOutcome?) {
+        completedCount += 1
+        if let outcome, outcome.aiStatus != .notAttempted {
+            tokenUsage.add(outcome.tokenUsage)
+        }
+    }
+
     var message: String {
-        var parts = [
-            "成功 \(successCount)/\(totalCount)",
-            "无资料 \(noDataCount)",
-            "失败 \(failureCount)",
-            "验证拒绝 \(validationRejectedCount)"
-        ]
+        var parts = [countMessage]
         if let lastIssue {
-            parts.append("原因：\(lastIssue)")
+            parts.append("最近一次问题：\(lastIssue)")
         }
         if tokenUsage.hasSamples {
             parts.append(
                 "输入 \(tokenText(tokenUsage.input))，输出 \(tokenText(tokenUsage.output))，总计 \(tokenText(tokenUsage.total)) Token"
             )
         }
-        return parts.joined(separator: "，")
+        return parts.joined(separator: "\n")
     }
 
     private func tokenText(_ value: Int?) -> String {
@@ -273,9 +295,9 @@ struct EnrichmentBatchSummary: Equatable, Sendable {
 
     private static func isFailure(_ status: LookupSourceStatus) -> Bool {
         switch status {
-        case .retryableFailure, .fatalFailure, .cancelled, .error:
+        case .retryableFailure, .fatalFailure, .error:
             return true
-        case .notAttempted, .found, .noNewFields, .notFound, .validationRejected:
+        case .notAttempted, .found, .noNewFields, .notFound, .validationRejected, .cancelled:
             return false
         }
     }

@@ -21,6 +21,7 @@ struct ISBNLookupEnrichmentTests {
 
         #expect(outcome.sourceReports == [MetadataSourceReport(source: .douban, status: .found)])
         #expect(outcome.draft.publisher == "海南出版社")
+        #expect(outcome.fieldSources == [.publisher: .douban])
         #expect(outcome.draft.title == draft.title)
         #expect(outcome.draft.author == draft.author)
     }

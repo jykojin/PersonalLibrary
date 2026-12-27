@@ -9,11 +9,11 @@ struct AddBookView: View {
     @Query(sort: \Bookshelf.sortOrder) private var bookshelves: [Bookshelf]
 
     // ISBN 扫描
-    @State private var isbn = ""
+    @State private var form = AddBookISBNForm()
+    @State private var isbnLookupTask: Task<Void, Never>?
+    @State private var saveState = AddBookSaveState()
     @State private var scannedISBN: String?
     @State private var showingScanner = false
-    @State private var isLookingUp = false
-    @State private var lookupError: String?
     @State private var duplicateBook: Book?
     @State private var showDuplicateAlert = false
     /// 同 ISBN 已有其它载体版本时的温和提示（不拦截添加）
@@ -21,31 +21,17 @@ struct AddBookView: View {
 
     // 智能补全
     @State private var isSmartFilling = false
-    @State private var smartFillMessage: String?
+    @State private var smartFillProgress = ""
+    @State private var smartFillResult: EnrichmentFormResult?
+    @State private var pendingFacts: EnrichmentOutcome?
     @State private var smartFillTask: Task<Void, Never>?
     @State private var aiAvailability = AIConfigAvailability.shared
     @State private var enrichmentCommitMarkers = EnrichmentManualCommitMarkers()
 
-    // 书籍信息
-    @State private var title = ""
-    @State private var author = ""
-    @State private var translator = ""
-    @State private var publisher = ""
-    @State private var publishDateText = ""
-    @State private var totalPages = ""
-    @State private var price = ""
-    @State private var bookDescription = ""
-    @State private var authorDescription = ""
-    @State private var bookIntroduction = ""
-
     // 封面
-    @State private var coverImageData: Data?
-    @State private var coverImageURL: String?
-    @State private var doubanURL: String?
     @State private var showWebSearch = false
 
     // 类型 & 状态 & 评分
-    @State private var bookType: BookType = .paper
     @State private var readingStatus: ReadingStatus = .idle
     @State private var rating: Int?
 
@@ -61,7 +47,7 @@ struct AddBookView: View {
                 // MARK: - ISBN 扫描区域
                 Section("扫描 / 输入 ISBN") {
                     HStack {
-                        TextField("ISBN", text: $isbn)
+                        TextField("ISBN", text: $form.fields.isbn)
                             .keyboardType(.numberPad)
 
                         Button {
@@ -73,10 +59,10 @@ struct AddBookView: View {
                     }
 
                     Button {
-                        Task { await performLookup(isbn: isbn) }
+                        startLookup(isbn: form.fields.isbn)
                     } label: {
                         HStack {
-                            if isLookingUp {
+                            if form.isLookingUp {
                                 ProgressView()
                                     .controlSize(.small)
                                 Text("查询中...")
@@ -86,9 +72,9 @@ struct AddBookView: View {
                             }
                         }
                     }
-                    .disabled(isbn.isEmpty || isLookingUp)
+                    .disabled(form.fields.isbn.isEmpty || form.isLookingUp)
 
-                    if let error = lookupError {
+                    if let error = form.lookupError {
                         Text(error)
                             .font(.caption)
                             .foregroundStyle(.red)
@@ -105,7 +91,7 @@ struct AddBookView: View {
                 // MARK: - 封面
                 Section("封面") {
                     VStack(spacing: 12) {
-                        if let imageData = coverImageData,
+                        if let imageData = form.fields.coverImageData,
                            let uiImage = UIImage(data: imageData) {
                             HStack {
                                 Spacer()
@@ -123,7 +109,7 @@ struct AddBookView: View {
                         Button {
                             showWebSearch = true
                         } label: {
-                            Label(coverImageData == nil ? "搜索封面" : "重新搜索封面",
+                            Label(form.fields.coverImageData == nil ? "搜索封面" : "重新搜索封面",
                                   systemImage: "magnifyingglass")
                         }
                     }
@@ -131,70 +117,40 @@ struct AddBookView: View {
 
                 // MARK: - 基本信息
                 Section("基本信息") {
-                    TextField("书名", text: $title)
-                    TextField("作者", text: $author)
-                    TextField("译者", text: $translator)
-                    TextField("出版社", text: $publisher)
-                    TextField("出版日期（YYYY-MM-DD）", text: $publishDateText)
+                    TextField("书名", text: $form.fields.title)
+                    TextField("作者", text: $form.fields.author)
+                    TextField("译者", text: $form.fields.translator)
+                    TextField("出版社", text: $form.fields.publisher)
+                    TextField("出版日期（YYYY-MM-DD）", text: $form.fields.publishDateText)
                         .keyboardType(.numbersAndPunctuation)
-                    TextField("总页数", text: $totalPages)
+                    TextField("总页数", text: $form.fields.totalPages)
                         .keyboardType(.numberPad)
-                    TextField("价格（如 ¥59.00）", text: $price)
+                    TextField("价格（如 ¥59.00）", text: $form.fields.price)
                 }
 
                 // MARK: - 智能补全
-                Section {
-                    if isSmartFilling {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text("补全中...")
-                            Spacer()
-                            Button("停止补全", role: .cancel) {
-                                smartFillTask?.cancel()
-                            }
-                        }
-                    } else {
-                        Button {
-                            startSmartFill(mode: .full)
-                        } label: {
-                            Label("智能补全书籍信息", systemImage: "wand.and.stars")
-                        }
-                        .disabled(!EnrichmentEntryPolicy.canStart(title: title, isbn: isbn))
-
-                        Button {
-                            startSmartFill(mode: .aiOnly)
-                        } label: {
-                            Label("AI智能补全", systemImage: "sparkles")
-                        }
-                        .disabled(
-                            !EnrichmentEntryPolicy.canStart(title: title, isbn: isbn)
-                            || !aiAvailability.isAvailable
-                        )
-
-                        if !aiAvailability.isAvailable {
-                            NavigationLink("配置 AI 智能补全") {
-                                AISettingsView()
-                            }
-                            .font(.caption)
-                        }
-                    }
-
-                    if let message = smartFillMessage {
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                EnrichmentFormSection(
+                    canStart: EnrichmentEntryPolicy.canStart(title: form.fields.title, isbn: form.fields.isbn),
+                    isAIAvailable: aiAvailability.isAvailable,
+                    progress: isSmartFilling ? smartFillProgress : nil,
+                    preview: pendingFacts.flatMap {
+                        EnrichmentFactsPreview($0, for: makeEnrichmentDraft(), pageText: form.fields.totalPages,
+                                               publicationDateText: form.fields.publishDateText)
+                    },
+                    result: smartFillResult,
+                    start: startSmartFill,
+                    stop: { smartFillTask?.cancel() }
+                )
 
                 // MARK: - 类型 & 状态
                 Section("类型与状态") {
-                    Picker("书籍类型", selection: $bookType) {
+                    Picker("书籍类型", selection: $form.fields.bookType) {
                         ForEach(BookType.allCases, id: \.self) { type in
                             Text(type.rawValue).tag(type)
                         }
                     }
                     // 改类型后原提示可能已不适用（如从纸质书改成电子书），先清掉
-                    .onChange(of: bookType) { _, _ in otherEditionHint = nil }
+                    .onChange(of: form.fields.bookType) { _, _ in otherEditionHint = nil }
 
                     Picker("阅读状态", selection: $readingStatus) {
                         ForEach(ReadingStatus.allCases, id: \.self) { status in
@@ -225,15 +181,15 @@ struct AddBookView: View {
                 // MARK: - 简介
                 Section("简介") {
                     DisclosureGroup("书籍简介") {
-                        TextEditor(text: $bookDescription)
+                        TextEditor(text: $form.fields.bookDescription)
                             .frame(minHeight: 80)
                     }
                     DisclosureGroup("作者简介") {
-                        TextEditor(text: $authorDescription)
+                        TextEditor(text: $form.fields.authorDescription)
                             .frame(minHeight: 80)
                     }
                     DisclosureGroup("AI简介") {
-                        TextEditor(text: $bookIntroduction)
+                        TextEditor(text: $form.fields.bookIntroduction)
                             .frame(minHeight: 120)
                     }
                 }
@@ -254,33 +210,41 @@ struct AddBookView: View {
                     TagSelectionEditor(selectedTags: $selectedTags)
                 }
             }
+            .disabled(saveState.isSaving)
             .navigationTitle("添加新书")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
+                        isbnLookupTask?.cancel()
+                        form.invalidate()
                         smartFillTask?.cancel()
                         dismiss()
                     }
+                    .disabled(saveState.isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { saveBook() }
-                        .disabled(title.isEmpty || author.isEmpty || isSmartFilling)
+                    Button(saveState.isSaving ? "正在保存…" : "保存") { saveBook() }
+                        .disabled(form.fields.title.isEmpty || form.fields.author.isEmpty || isSmartFilling || saveState.isSaving)
                 }
             }
-            .interactiveDismissDisabled(isSmartFilling)
+            .interactiveDismissDisabled(isSmartFilling || saveState.isSaving)
+            .alert("添加图书失败", isPresented: Binding(get: { saveState.error != nil }, set: { if !$0 { saveState.error = nil } })) {
+                Button("知道了") { saveState.error = nil }
+            } message: {
+                Text("输入内容已保留，可以再次保存。\n" + (saveState.error ?? ""))
+            }
             .sheet(isPresented: $showingScanner) {
-                BarcodeScannerView(scannedISBN: $scannedISBN, isPresented: $showingScanner)
+                BarcodeScannerView(isPresented: $showingScanner) { code in
+                    guard !code.isEmpty else { return }
+                    scannedISBN = code
+                    form.fields.isbn = code
+                    startLookup(isbn: code)
+                }
             }
             .sheet(isPresented: $showWebSearch) {
-                CoverWebSearchView(bookTitle: title, bookAuthor: author) { imageData in
-                    coverImageData = imageData  // 已在搜索页内部裁剪+压缩（§4.1）
-                }
-            }
-            .onChange(of: scannedISBN) { _, newValue in
-                if let newValue, !newValue.isEmpty {
-                    isbn = newValue
-                    Task { await performLookup(isbn: newValue) }
+                CoverWebSearchView(bookTitle: form.fields.title, bookAuthor: form.fields.author) { imageData in
+                    form.selectCover(imageData)
                 }
             }
             .onDisappear {
@@ -305,13 +269,19 @@ struct AddBookView: View {
 
     // MARK: - ISBN Lookup
 
-    private func performLookup(isbn: String) async {
-        guard !isbn.isEmpty else { return }
+    private func startLookup(isbn: String) {
+        isbnLookupTask?.cancel()
+        form.invalidate()
+        isbnLookupTask = Task { await performLookup(isbn: isbn) }
+    }
+
+    private func performLookup(isbn requestedISBN: String) async {
+        guard !requestedISBN.isEmpty, requestedISBN == form.fields.isbn, !Task.isCancelled else { return }
 
         // ISBN 去重检查：只有"同 ISBN + 同载体"才算重复。
         // 同一本书的纸质版与电子版是两本书（常见于实体书 + 微信读书电子版都收），
         // 不能让已有的电子书拦住纸质书的添加。
-        let existing = ISBNDuplicateChecker.findExisting(isbn: isbn, bookType: bookType, in: modelContext)
+        let existing = ISBNDuplicateChecker.findExisting(isbn: requestedISBN, bookType: form.fields.bookType, in: modelContext)
         if let existing {
             duplicateBook = existing
             showDuplicateAlert = true
@@ -319,128 +289,81 @@ struct AddBookView: View {
         }
 
         // 存在其它载体的版本 → 放行，但温和提示一下
-        let otherEditions = ISBNDuplicateChecker.findOtherEditions(isbn: isbn, excluding: bookType, in: modelContext)
+        let otherEditions = ISBNDuplicateChecker.findOtherEditions(isbn: requestedISBN, excluding: form.fields.bookType, in: modelContext)
         if let other = otherEditions.first {
-            otherEditionHint = "你已有这本书的\(other.bookType.rawValue)版「\(other.title)」，本次将新增\(bookType.rawValue)。"
+            otherEditionHint = "你已有这本书的\(other.bookType.rawValue)版「\(other.title)」，本次将新增\(form.fields.bookType.rawValue)。"
         } else {
             otherEditionHint = nil
         }
 
-        isLookingUp = true
-        lookupError = nil
-
-        do {
-            if let result = try await lookupService.lookup(isbn: isbn) {
-                title = result.title
-                author = result.author
-                publisher = result.publisher ?? ""
-                translator = result.translator ?? ""
-                publishDateText = result.publishDate ?? ""
-                totalPages = result.totalPages.map { String($0) } ?? ""
-                price = result.price ?? ""
-                bookDescription = result.bookDescription ?? ""
-                authorDescription = result.authorDescription ?? ""
-                coverImageURL = result.coverImageURL
-                doubanURL = result.doubanURL
-
-                // 下载封面图片
-                if let urlString = result.coverImageURL {
-                    coverImageData = await CoverFetchService.shared.downloadWithReferer(urlStr: urlString)
-                }
-
-                // 作者简介如果网络没拿到，尝试本地 DB
-                if authorDescription.isEmpty {
-                    if let localDesc = findLocalAuthorDescription(for: result.author) {
-                        authorDescription = localDesc
-                    }
-                }
-            } else {
-                lookupError = "未找到该 ISBN 对应的书籍信息。ISBN 已保留，请填写书名和作者后保存，或尝试智能补全。"
-            }
-        } catch {
-            lookupError = "查询失败：\(error.localizedDescription)"
-        }
-
-        isLookingUp = false
+        await form.lookup(
+            isbn: requestedISBN,
+            fetch: { try await lookupService.lookup(isbn: $0) },
+            download: { await CoverFetchService.shared.downloadWithReferer(urlStr: $0) },
+            localAuthorDescription: findLocalAuthorDescription
+        )
     }
 
     // MARK: - Smart Fill (手动触发，走书名搜索)
 
     private func startSmartFill(mode: EnrichmentMode) {
+        guard smartFillTask == nil, EnrichmentEntryPolicy.canStart(title: form.fields.title, isbn: form.fields.isbn) else { return }
         smartFillTask = Task { await performSmartFill(mode: mode) }
     }
 
     private func performSmartFill(mode: EnrichmentMode = .full) async {
-        guard EnrichmentEntryPolicy.canStart(title: title, isbn: isbn) else { return }
         isSmartFilling = true
-        smartFillMessage = nil
+        smartFillProgress = "正在检查缺失资料…"
+        smartFillResult = nil
         defer {
             isSmartFilling = false
+            pendingFacts = nil
             smartFillTask = nil
         }
 
         let draft = makeEnrichmentDraft()
         let outcome = await EnrichmentBackgroundExecution().run(
-            named: mode == .aiOnly ? "AI智能补全" : "智能补全书籍信息"
+            named: mode == .full ? "智能补全书籍信息" : "AI智能补全"
         ) {
-            await EnrichmentCoordinator.live().enrich(
+            let coordinator = EnrichmentCoordinator.live(
+                onVerifiedFacts: { pendingFacts = EnrichmentOutcome(originalDraft: draft, draft: $0) },
+                onProgress: { smartFillProgress = $0 }
+            )
+            return await coordinator.enrich(
                 draft,
                 mode: mode,
-                localAuthorDescription: findLocalAuthorDescription(for: author)
+                lookupLocalAuthorDescription: findLocalAuthorDescription(for:)
             )
         }
-        let appliedOutcome = outcome.rebased(on: makeEnrichmentDraft())
-        applyEnrichedDraft(appliedOutcome.draft)
-        enrichmentCommitMarkers.record(appliedOutcome, mode: mode)
-
-        if appliedOutcome.termination == .cancelled || Task.isCancelled {
-            smartFillMessage = "已停止补全"
+        let current = makeEnrichmentDraft()
+        guard var appliedOutcome = current.applyingFormOutcome(
+            outcome, pageText: form.fields.totalPages, publicationDateText: form.fields.publishDateText
+        ) else {
+            smartFillResult = .identityChanged(current: current)
             return
         }
+        if Task.isCancelled { appliedOutcome.termination = .cancelled }
+        form.applyEnrichedDraft(appliedOutcome)
+        enrichmentCommitMarkers.record(appliedOutcome, mode: mode)
 
-        if appliedOutcome.changedFields.isEmpty {
-            if appliedOutcome.aiStatus == .notAttempted && mode == .aiOnly {
-                smartFillMessage = "请先在设置中完成支持联网检索的 AI 配置"
-            } else if let issue = appliedOutcome.aiIssueDescription {
-                smartFillMessage = "补全未完成：\(issue)"
-            } else {
-                smartFillMessage = "未找到可补全的信息"
-            }
-        } else {
-            let tokenText = appliedOutcome.tokenUsage.total.map { "，Token：\($0)" } ?? ""
-            let issueText = appliedOutcome.aiIssueDescription.map { "；AI \($0)" } ?? ""
-            smartFillMessage = "已补全 \(appliedOutcome.changedFields.count) 个字段\(tokenText)\(issueText)"
-        }
+        smartFillResult = EnrichmentFormResult(outcome: outcome, applied: appliedOutcome, mode: mode)
     }
 
     private func makeEnrichmentDraft() -> BookDraft {
         BookDraft(
-            title: title,
-            author: author,
-            translator: translator,
-            isbn: isbn,
-            publisher: publisher,
-            publishDate: PublicationDateParser.parse(publishDateText),
-            totalPages: Int(totalPages) ?? 0,
-            price: price,
-            bookDescription: bookDescription,
-            authorDescription: authorDescription,
-            aiIntroduction: bookIntroduction,
+            title: form.fields.title,
+            author: form.fields.author,
+            translator: form.fields.translator,
+            isbn: form.fields.isbn,
+            publisher: form.fields.publisher,
+            publishDate: PublicationDateParser.parse(form.fields.publishDateText),
+            totalPages: Int(form.fields.totalPages) ?? 0,
+            price: form.fields.price,
+            bookDescription: form.fields.bookDescription,
+            authorDescription: form.fields.authorDescription,
+            aiIntroduction: form.fields.bookIntroduction,
             rating: rating
         )
-    }
-
-    private func applyEnrichedDraft(_ draft: BookDraft) {
-        title = draft.title
-        author = draft.author
-        translator = draft.translator ?? ""
-        publisher = draft.publisher ?? ""
-        publishDateText = PublicationDateParser.format(draft.publishDate)
-        totalPages = draft.totalPages > 0 ? String(draft.totalPages) : ""
-        price = draft.price ?? ""
-        bookDescription = draft.bookDescription ?? ""
-        authorDescription = draft.authorDescription ?? ""
-        bookIntroduction = draft.aiIntroduction ?? ""
     }
 
     // MARK: - Local Author Description
@@ -461,96 +384,121 @@ struct AddBookView: View {
     // MARK: - Save
 
     private func saveBook() {
+        isbnLookupTask?.cancel()
+        form.invalidate()
         // 在主线程收集值类型字段 + 关系标识（关系对象属于主 context，不能跨 context 传递）。
         // 全部写入放后台 context：主 context 被列表 @Query 注册了全部书，直接在主 context
         // insert/save 会 bridge 所有已注册对象造成卡顿（§4.2）。
         let container = modelContext.container
-        let titleVal = title.trimmingCharacters(in: .whitespaces)
-        let authorVal = author.trimmingCharacters(in: .whitespaces)
-        let translatorVal = translator.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isbnVal = isbn.isEmpty ? nil : isbn
-        let publisherVal = publisher.isEmpty ? nil : publisher
-        let publishDateVal = PublicationDateParser.parse(publishDateText)
-        let totalPagesVal = Int(totalPages) ?? 0
-        let priceVal = price.isEmpty ? nil : price
-        let doubanURLVal = doubanURL
-        let bookTypeVal = bookType
-        let bookDescVal = bookDescription.isEmpty ? nil : bookDescription
-        let authorDescVal = authorDescription.isEmpty ? nil : authorDescription
-        let bookIntroductionVal = bookIntroduction.isEmpty ? nil : bookIntroduction
-        let coverURLVal = coverImageURL
-        let rawCover = coverImageData
+        let titleVal = form.fields.title.trimmingCharacters(in: .whitespaces)
+        let authorVal = form.fields.author.trimmingCharacters(in: .whitespaces)
+        let translatorVal = form.fields.translator.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isbnVal = form.fields.isbn.isEmpty ? nil : form.fields.isbn
+        let publisherVal = form.fields.publisher.isEmpty ? nil : form.fields.publisher
+        let publishDateVal = PublicationDateParser.parse(form.fields.publishDateText)
+        let totalPagesVal = Int(form.fields.totalPages) ?? 0
+        let priceVal = form.fields.price.isEmpty ? nil : form.fields.price
+        let doubanURLVal = form.fields.doubanURL
+        let bookTypeVal = form.fields.bookType
+        let bookDescVal = form.fields.bookDescription.isEmpty ? nil : form.fields.bookDescription
+        let authorDescVal = form.fields.authorDescription.isEmpty ? nil : form.fields.authorDescription
+        let bookIntroductionVal = form.fields.bookIntroduction.isEmpty ? nil : form.fields.bookIntroduction
+        let coverURLVal = form.fields.coverImageURL
+        let rawCover = form.fields.coverImageData
         let statusVal = readingStatus
         let ratingVal = rating
         let shelfID = selectedBookshelf?.persistentModelID
         let tagNames = Array(selectedTags)
-        let source: AddSource = scannedISBN != nil ? .scanned : .manual
+        let source: AddSource = BookIdentityMatcher.isbnMatches(scannedISBN, isbnVal) ? .scanned : .manual
         let completedAt = Date()
-        let lastEnrichmentDateVal = enrichmentCommitMarkers.shouldRecordMetadataCompletion
+        let markers = enrichmentCommitMarkers.forDraft(makeEnrichmentDraft())
+        let lastEnrichmentDateVal = markers.shouldRecordMetadataCompletion
             ? completedAt
             : nil
-        let lastAIEnrichmentDateVal = enrichmentCommitMarkers.shouldRecordAICompletion
+        let lastAIEnrichmentDateVal = markers.shouldRecordAICompletion
             ? completedAt
             : nil
 
-        dismiss()
+        saveState.start(onSaved: { dismiss() }) {
+            try await Task.detached(priority: .userInitiated) {
+                let bg = ModelContext(container)
+                bg.autosaveEnabled = false
 
-        Task.detached(priority: .userInitiated) {
-            let bg = ModelContext(container)
-            bg.autosaveEnabled = false
+                let book = Book(
+                    title: titleVal,
+                    author: authorVal,
+                    translator: translatorVal.isEmpty ? nil : translatorVal,
+                    isbn: isbnVal,
+                    publisher: publisherVal,
+                    publishDate: publishDateVal,
+                    totalPages: totalPagesVal,
+                    price: priceVal,
+                    doubanURL: doubanURLVal,
+                    bookType: bookTypeVal,
+                    bookDescription: bookDescVal,
+                    authorDescription: authorDescVal,
+                    coverImageURL: coverURLVal
+                )
+                book.coverImageData = rawCover.map { CoverImageProcessor.thumbnailData(from: $0) }  // 大图先压缩略图（后台线程）
+                book.status = statusVal
+                book.statusChangedDate = Date()
+                book.rating = ratingVal
+                book.bookIntroduction = bookIntroductionVal
+                book.addSource = source
+                book.lastEnrichmentDate = lastEnrichmentDateVal
+                book.lastAIEnrichmentDate = lastAIEnrichmentDateVal
 
-            let book = Book(
-                title: titleVal,
-                author: authorVal,
-                translator: translatorVal.isEmpty ? nil : translatorVal,
-                isbn: isbnVal,
-                publisher: publisherVal,
-                publishDate: publishDateVal,
-                totalPages: totalPagesVal,
-                price: priceVal,
-                doubanURL: doubanURLVal,
-                bookType: bookTypeVal,
-                bookDescription: bookDescVal,
-                authorDescription: authorDescVal,
-                coverImageURL: coverURLVal
-            )
-            book.coverImageData = rawCover.map { CoverImageProcessor.thumbnailData(from: $0) }  // 大图先压缩略图（后台线程）
-            book.status = statusVal
-            book.statusChangedDate = Date()
-            book.rating = ratingVal
-            book.bookIntroduction = bookIntroductionVal
-            book.addSource = source
-            book.lastEnrichmentDate = lastEnrichmentDateVal
-            book.lastAIEnrichmentDate = lastAIEnrichmentDateVal
-
-            // 书架：来自主 context @Query，按 ID 在后台 context 重新取
-            if let shelfID, let shelf = bg.model(for: shelfID) as? Bookshelf {
-                book.bookshelf = shelf
-            }
-            // 标签：按名字在后台 context 查找或创建（与 BatchTagView.applyTags 一致）
-            if !tagNames.isEmpty {
-                let existing = (try? bg.fetch(FetchDescriptor<Tag>())) ?? []
-                var tagMap = Dictionary(existing.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-                var bookTags: [Tag] = []
-                for name in tagNames {
-                    if let tag = tagMap[name] {
-                        bookTags.append(tag)
-                    } else {
-                        let tag = Tag(name: name)
-                        bg.insert(tag)
-                        tagMap[name] = tag
-                        bookTags.append(tag)
-                    }
+                // 书架：来自主 context @Query，按 ID 在后台 context 重新取
+                if let shelfID, let shelf = bg.model(for: shelfID) as? Bookshelf {
+                    book.bookshelf = shelf
                 }
-                book.tags = bookTags
-            }
+                // 标签：按名字在后台 context 查找或创建（与 BatchTagView.applyTags 一致）
+                if !tagNames.isEmpty {
+                    let existing = try bg.fetch(FetchDescriptor<Tag>())
+                    var tagMap = Dictionary(existing.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+                    var bookTags: [Tag] = []
+                    for name in tagNames {
+                        if let tag = tagMap[name] {
+                            bookTags.append(tag)
+                        } else {
+                            let tag = Tag(name: name)
+                            bg.insert(tag)
+                            tagMap[name] = tag
+                            bookTags.append(tag)
+                        }
+                    }
+                    book.tags = bookTags
+                }
 
-            bg.insert(book)
-            bg.insert(ImportRecord(source: source.rawValue, totalCount: 1, successCount: 1))
-            try? bg.save()
+                bg.insert(book)
+                bg.insert(ImportRecord(source: source.rawValue, totalCount: 1, successCount: 1))
+                try bg.save()
+            }.value
         }
     }
 
+}
+
+@MainActor @Observable
+final class AddBookSaveState {
+    private(set) var isSaving = false
+    var error: String?
+
+    @discardableResult
+    func start(onSaved: @escaping @MainActor () -> Void, write: @escaping @MainActor () async throws -> Void) -> Task<Void, Never>? {
+        guard !isSaving else { return nil }
+        isSaving = true
+        error = nil
+        return Task {
+            defer { isSaving = false }
+            do {
+                try await write()
+                onSaved()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
 }
 
 // MARK: - Tag Chip View

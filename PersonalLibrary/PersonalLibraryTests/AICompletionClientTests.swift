@@ -5,11 +5,159 @@ import Testing
 
 @Suite("AI Completion Client Tests")
 struct AICompletionClientTests {
-    @Test("同一补全先原生事实再 Chat 简介，来源模式不污染简介深度思考")
-    func nativeFactsThenChatIntroduction() async throws {
-        let facts = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"price":{"value":"人民币88元","sources":["[ref_1]"]}}}"#
+    @Test("百炼 Qwen4 一次书目检索即可采纳有来源的资料，并保留未核实字段为空")
+    func qwen4RetrievesVerifiedFactsInOneStructuredSearch() async throws {
+        let http = QwenBookSearchReplay()
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: config)
+        let draft = BookDraft(title: "西方哲学十五讲", author: "张志伟")
+
+        let outcome = await service.enrich(draft: draft, targets: [.price, .translator])
+
+        #expect(outcome.status == .found)
+        #expect(outcome.draft.price == "人民币58.00元")
+        #expect(outcome.evidence[.price]?.map(\.absoluteString) == ["https://catalog.example/book"])
+        #expect(outcome.draft.translator == nil)
+        #expect(outcome.evidence[.translator] == nil)
+        #expect(await http.requests.count == 1)
+
+        // A schema that requires an invented translator or ISBN cannot describe this reply.
+        typealias Object = [String: Any]
+        let data = try #require(await http.requests.first?.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? Object)
+        let parameters = try #require(body["parameters"] as? Object)
+        let format = try #require(parameters["response_format"] as? Object)
+        let definition = try #require(format["json_schema"] as? Object)
+        let schema = try #require(definition["schema"] as? Object)
+        #expect(schema["type"] as? String == "object")
+        let properties = try #require(schema["properties"] as? [String: Object])
+        let fields = try #require(properties["fields"])
+        let targets = try #require(fields["properties"] as? [String: Object])
+        #expect(Set(targets.keys) == ["price", "translator"])
+        #expect(fields["additionalProperties"] as? Bool == false)
+        func allowsUnknown(_ field: String, in parent: Object) -> Bool {
+            if (parent["required"] as? [String])?.contains(field) != true { return true }
+            let property = (parent["properties"] as? [String: Object])?[field]
+            return (property?["type"] as? [String])?.contains("null") == true
+                || (property?["anyOf"] as? [Object])?.contains(where: { $0["type"] as? String == "null" }) == true
+        }
+        #expect(allowsUnknown("translator", in: fields))
+        let identity = try #require(properties["identity"])
+        #expect(allowsUnknown("matched_isbn", in: identity))
+        let status = try #require(properties["status"])
+        #expect(status["const"] as? String != "ok")
+        #expect((status["enum"] as? [String])?.contains(where: { $0 != "ok" }) ?? true)
+    }
+
+    @Test("Qwen4 的严格书目结构仍会拒绝错误的 ISBN 或本次搜索以外的编号", arguments: [true, false])
+    func qwen4StructuredSearchRejectsUnverifiedFacts(mismatchedISBN: Bool) async {
+        let http = QwenBookSearchReplay(
+            matchedISBN: mismatchedISBN ? "9787100240468" : "9787516125250",
+            priceReference: mismatchedISBN ? "[ref_2]" : "[ref_7]"
+        )
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: config)
+        let draft = BookDraft(title: "西方哲学十五讲", author: "张志伟", isbn: "9787516125250")
+
+        let outcome = await service.enrich(draft: draft, targets: [.price, .translator])
+
+        #expect(outcome.draft.price == nil)
+        #expect(outcome.evidence.isEmpty)
+        if mismatchedISBN {
+            #expect(outcome.issues.first?.comparison?.kind == .isbn)
+        } else {
+            #expect(outcome.rejections[.price] == "来源不在本次搜索结果中")
+        }
+        #expect(await http.requests.count == 1)
+    }
+
+    @Test("仅补书目可读取一个完整的 JSON 代码块并核验百炼来源")
+    func qwen4BibliographyAcceptsFencedFactObject() async throws {
+        let facts = #"{"status":"ok","identity":{"matched_title":"西方哲学十五讲","matched_author":"张志伟"},"fields":{"publisher":{"value":"北京大学出版社","sources":["[ref_2]"]}}}"#
+        let native: [String: Any] = ["output": [
+            "choices": [["finish_reason": "stop", "message": ["content": [
+                ["text": "```json\r\n"], ["text": facts], ["text": "\r\n```"]
+            ]]]],
+            "search_info": ["search_results": [["index": 2, "url": "https://catalog.example/book"]]]
+        ]]
+        let body = try JSONSerialization.data(withJSONObject: native)
+        let http = SequenceHTTPDataClient(responses: [(body, 200, [:]), (body, 200, [:])])
+        var config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        config.model = "qwen4-max"
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: config)
+
+        let outcome = await service.enrich(draft: BookDraft(title: "西方哲学十五讲", author: "张志伟"), targets: [.publisher])
+
+        #expect(outcome.status == .found)
+        #expect(outcome.draft.publisher == "北京大学出版社")
+        #expect(outcome.evidence[.publisher]?.map(\.absoluteString) == ["https://catalog.example/book"])
+        #expect(await http.requestCount == 1)
+    }
+
+    @Test("可采用的书目资料会保留，出版补查与简介的不同问题按阶段显示")
+    func retainsVerifiedFactsAndReportsBothLaterFailures() async throws {
+        let facts = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"price":{"value":"88元","sources":["[ref_1]"]}}}"#
         let native: [String: Any] = ["output": [
             "choices": [["message": ["content": facts]]],
+            "search_info": ["search_results": [["index": 1, "url": "https://research.example/book"]]]
+        ]]
+        let http = SequenceHTTPDataClient(responses: [
+            (try JSONSerialization.data(withJSONObject: native), 200, [:]),
+            (Data(#"{"output":{"choices":[]}}"#.utf8), 200, [:]),
+            (Data(#"{"message":"private-response-marker"}"#.utf8), 422, [:])
+        ])
+        let service = AIEnrichmentService(
+            client: OpenAICompatibleAIClient(httpClient: http),
+            config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+        )
+        let draft = BookDraft(title: "示例图书", author: "示例作者")
+        let outcome = await service.enrich(draft: draft, targets: [.price, .totalPages, .aiIntroduction])
+
+        #expect(outcome.draft.price == "88元")
+        #expect(outcome.draft.aiIntroduction == nil)
+        #expect(outcome.issues.map(\.stage) == [.publication, .introduction])
+        #expect(outcome.issues.first?.reason == AIClientError.missingChoices.localizedDescription)
+        #expect(outcome.issues.last?.reason.contains("HTTP 422") == true)
+        #expect(!outcome.status.displayText.contains("private-response-marker"))
+        #expect(!outcome.status.displayText.contains(draft.title))
+        #expect(await http.requestCount == 3)
+    }
+
+    @Test("区分格式不兼容、候选为空、缺少正文与非 JSON", arguments: [
+        ("", AIClientError.emptyResponseBody),
+        ("invalid body", AIClientError.invalidJSON),
+        (#"{"choices":"private-response-marker"}"#, AIClientError.incompatibleCompletion),
+        (#"{"choices":[{"message":{"content":[{"text":"unexpected block in a chat reply"}]}}]}"#, AIClientError.incompatibleCompletion),
+        (#"{"choices":[]}"#, AIClientError.missingChoices),
+        (#"{"error":{"message":"private-response-marker"}}"#, AIClientError.providerReportedError),
+        (#"{"choices":[{"message":{"reasoning_content":"private-response-marker"}}]}"#, AIClientError.emptyContent)
+    ])
+    func identifiesCompletionResponseProblem(body: String, expected: AIClientError) async {
+        let client = OpenAICompatibleAIClient(httpClient: StubHTTPDataClient(data: Data(body.utf8), statusCode: 200))
+        await #expect(throws: expected) {
+            _ = try await client.complete(request: AICompletionRequest(messages: []), config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        }
+        #expect(!expected.localizedDescription.contains("private-response-marker"))
+    }
+
+    @Test("同一补全按百炼模型选择同域原生书目接口，再用 Chat 生成简介", arguments: [
+        ("qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        ("qwen4-max", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        ("qwen4-max-preview", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        ("qwen4-max", "https://dashscope.aliyuncs.com/compatible-mode/v1/"),
+        ("qwen4-max", "https://workspace-example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+    ])
+    func nativeFactsThenChatIntroduction(model: String, baseURL: String) async throws {
+        let facts = #"{"status":"ok","identity":{"matched_title":"示例图书","matched_author":"示例作者"},"fields":{"price":{"value":"人民币88元","sources":["[ref_1]"]}}}"#
+        let multimodal = model != "qwen-plus"
+        let factContent: Any = multimodal ? [["text": String(facts.prefix(12))], ["text": String(facts.dropFirst(12))]] as Any : facts
+        let native: [String: Any] = ["output": [
+            "choices": [["message": ["content": factContent]]],
             "search_info": ["search_results": [["index": 1, "url": "https://research.example/book"]]]
         ]]
         let introduction: [String: Any] = [
@@ -29,7 +177,11 @@ struct AICompletionClientTests {
             (try JSONSerialization.data(withJSONObject: native), 200, [:]),
             (try JSONSerialization.data(withJSONObject: chat), 200, [:])
         ])
-        let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key"))
+        let endpoint = try #require(URL(string: baseURL))
+        var config = AIConfig(platform: .bailian, endpoint: endpoint,
+                              apiKey: "test-key", model: model, searchStrategy: .enableSearch)
+        config.verifiedSearchConfigurationID = config.searchConfigurationID
+        let service = AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: http), config: config)
 
         let outcome = await service.enrich(draft: BookDraft(title: "示例图书", author: "示例作者"), targets: [.price, .aiIntroduction])
 
@@ -37,9 +189,29 @@ struct AICompletionClientTests {
         #expect(outcome.draft.price == "人民币88元")
         #expect(outcome.draft.aiIntroduction?.contains("示例图书") == true)
         let requests = await http.requests
-        #expect(requests.map { $0.url!.path } == ["/api/v1/services/aigc/text-generation/generation", "/compatible-mode/v1/chat/completions"])
+        let nativeService = multimodal ? "multimodal-generation" : "text-generation"
+        #expect(requests.compactMap { $0.url?.path } == ["/api/v1/services/aigc/\(nativeService)/generation", "/compatible-mode/v1/chat/completions"])
+        #expect(requests.allSatisfy { $0.url?.host == endpoint.host })
+        #expect(outcome.evidence[.price] == [URL(string: "https://research.example/book")!])
+        let factRequest = try #require(requests.first)
+        let factData = try #require(factRequest.httpBody)
+        let factBody = try #require(JSONSerialization.jsonObject(with: factData) as? [String: Any])
+        #expect(factBody["model"] as? String == model)
+        let factParameters = try #require(factBody["parameters"] as? [String: Any])
+        let factFormat = try #require(factParameters["response_format"] as? [String: Any])
+        #expect(factFormat["type"] as? String == (multimodal ? "json_schema" : "json_object"))
+        if multimodal {
+            let input = try #require(factBody["input"] as? [String: Any])
+            let messages = try #require(input["messages"] as? [[String: Any]])
+            #expect(messages.compactMap { $0["role"] as? String } == ["system", "user"])
+            for message in messages {
+                let parts = try #require(message["content"] as? [[String: String]])
+                #expect(parts.count == 1 && parts.first?["text"]?.isEmpty == false)
+            }
+        }
         let introRequest = try #require(requests.last)
         let body = try #require(JSONSerialization.jsonObject(with: introRequest.httpBody!) as? [String: Any])
+        #expect((body["response_format"] as? [String: String])?["type"] == "json_object")
         #expect(body["enable_thinking"] as? Bool == true)
         #expect(body["thinking_budget"] as? Int == 4_096)
         #expect(body["parameters"] == nil)
@@ -49,12 +221,13 @@ struct AICompletionClientTests {
     @Test("要求平台来源时不会把其他接口或地区的密钥迁移到百炼北京原生接口", arguments: [
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
         "https://api.example.com/v1",
-        "https://dashscope.aliyuncs.com/other-path"
-    ])
-    func nativeSearchDoesNotRedirectConfiguredCredentials(endpoint: String) async {
+        "https://dashscope.aliyuncs.com/other-path",
+        "https://workspace-example.cn-beijing.maas.aliyuncs.com/other-path"
+    ], ["qwen-plus", "qwen4-max"])
+    func nativeSearchDoesNotRedirectConfiguredCredentials(endpoint: String, model: String) async {
         let http = StubHTTPDataClient(data: Data(), statusCode: 200)
         let client = OpenAICompatibleAIClient(httpClient: http)
-        let config = AIConfig(platform: .bailian, endpoint: URL(string: endpoint)!, apiKey: "test-key", model: "qwen-plus", searchStrategy: .enableSearch)
+        let config = AIConfig(platform: .bailian, endpoint: URL(string: endpoint)!, apiKey: "test-key", model: model, searchStrategy: .enableSearch)
         await #expect(throws: AIClientError.searchUnsupported) {
             _ = try await client.complete(
                 request: AICompletionRequest(messages: [], requiresSearchReferences: true), config: config
@@ -67,7 +240,22 @@ struct AICompletionClientTests {
     func rejectsDuplicateProviderReferenceIndices() async {
         let data = #"{"output":{"choices":[{"message":{"content":"{}"}}],"search_info":{"search_results":[{"index":1,"url":"https://one.example/book"},{"index":1,"url":"https://two.example/book"}]}}}"#.data(using: .utf8)!
         let client = OpenAICompatibleAIClient(httpClient: StubHTTPDataClient(data: data, statusCode: 200))
-        await #expect(throws: AIClientError.invalidResponse) {
+        await #expect(throws: AIClientError.duplicateReferenceIndex) {
+            _ = try await client.complete(
+                request: AICompletionRequest(messages: [], requiresSearchReferences: true),
+                config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+            )
+        }
+    }
+
+    @Test("区分来源列表结构错误与非正数来源编号", arguments: [
+        (#"{"index":"private-response-marker","url":"https://one.example"}"#, AIClientError.invalidSearchReferences),
+        (#"{"index":0,"url":"https://one.example"}"#, AIClientError.nonpositiveReferenceIndex)
+    ])
+    func identifiesInvalidNativeSearchReferences(source: String, expected: AIClientError) async {
+        let data = Data(#"{"output":{"choices":[{"message":{"content":"ok"}}],"search_info":{"search_results":[\#(source)]}}}"#.utf8)
+        let client = OpenAICompatibleAIClient(httpClient: StubHTTPDataClient(data: data, statusCode: 200))
+        await #expect(throws: expected) {
             _ = try await client.complete(
                 request: AICompletionRequest(messages: [], requiresSearchReferences: true),
                 config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
@@ -404,12 +592,13 @@ struct AICompletionClientTests {
         #expect(await http.lastRequest == nil)
     }
 
-    @Test("401 与 403 统一映射为认证失败", arguments: [401, 403])
+    @Test("区分 401 凭证失败与 403 权限不足", arguments: [401, 403])
     func mapsAuthenticationFailures(statusCode: Int) async {
         let http = StubHTTPDataClient(data: Data(), statusCode: statusCode)
         let client = OpenAICompatibleAIClient(httpClient: http)
 
-        await #expect(throws: AIClientError.unauthorized) {
+        let expected: AIClientError = statusCode == 401 ? .unauthorized : .forbidden
+        await #expect(throws: expected) {
             _ = try await client.listModels(
                 config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
             )
@@ -421,7 +610,7 @@ struct AICompletionClientTests {
         let config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
         let missingModel = #"{"code":"InvalidParameter","message":"Model not exist."}"#
             .data(using: .utf8)!
-        await #expect(throws: AIClientError.modelUnavailable) {
+        await #expect(throws: AIClientError.modelUnavailable(statusCode: 400)) {
             _ = try await OpenAICompatibleAIClient(
                 httpClient: StubHTTPDataClient(data: missingModel, statusCode: 400)
             ).complete(request: AICompletionRequest(messages: []), config: config)
@@ -431,6 +620,12 @@ struct AICompletionClientTests {
         await #expect(throws: AIClientError.endpointUnavailable) {
             _ = try await OpenAICompatibleAIClient(
                 httpClient: StubHTTPDataClient(data: missingEndpoint, statusCode: 404)
+            ).complete(request: AICompletionRequest(messages: []), config: config)
+        }
+        let rejectedParameter = Data(#"{"error":{"message":"response format not found for this model: private-response-marker"}}"#.utf8)
+        await #expect(throws: AIClientError.unexpectedStatus(400)) {
+            _ = try await OpenAICompatibleAIClient(
+                httpClient: StubHTTPDataClient(data: rejectedParameter, statusCode: 400)
             ).complete(request: AICompletionRequest(messages: []), config: config)
         }
     }
@@ -537,7 +732,7 @@ struct AICompletionClientTests {
                 httpClient: ThrowingHTTPDataClient(failure: .cancelled)
             ).complete(request: AICompletionRequest(messages: []), config: config)
         }
-        await #expect(throws: AIClientError.invalidResponse) {
+        await #expect(throws: AIClientError.invalidJSON) {
             _ = try await OpenAICompatibleAIClient(
                 httpClient: StubHTTPDataClient(data: Data("not-json".utf8), statusCode: 200)
             ).listModels(config: config)
@@ -770,6 +965,45 @@ struct AICompletionClientTests {
 private struct PublicAIHostResolver: AIHostAddressResolving {
     func resolve(_ host: String) async throws -> [String] {
         ["93.184.216.34"]
+    }
+}
+
+private actor QwenBookSearchReplay: HTTPDataClient {
+    private(set) var requests: [URLRequest] = []
+    private let matchedISBN: String?
+    private let priceReference: String
+
+    init(matchedISBN: String? = nil, priceReference: String = "[ref_2]") {
+        self.matchedISBN = matchedISBN
+        self.priceReference = priceReference
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        requests.append(request)
+        let requestData = try #require(request.httpBody)
+        let body = try JSONSerialization.jsonObject(with: requestData) as? [String: Any]
+        let parameters = body?["parameters"] as? [String: Any]
+        let format = parameters?["response_format"] as? [String: Any]
+        let schema = format?["json_schema"] as? [String: Any]
+        let search = parameters?["search_options"] as? [String: Any]
+        let strictSearch = request.url?.path == "/api/v1/services/aigc/multimodal-generation/generation"
+            && format?["type"] as? String == "json_schema" && schema?["strict"] as? Bool == true
+            && parameters?["enable_search"] as? Bool == true && search?["forced_search"] as? Bool == true
+            && search?["enable_source"] as? Bool == true && search?["enable_citation"] as? Bool == true
+            && search?["citation_format"] as? String == "[ref_<number>]"
+        let identity: [String: Any] = ["matched_title": "西方哲学十五讲", "matched_author": "张志伟",
+                                       "matched_isbn": matchedISBN as Any? ?? NSNull()]
+        let fields: [String: Any] = ["price": ["value": "人民币58.00元", "sources": [priceReference]], "translator": NSNull()]
+        let factData = try JSONSerialization.data(withJSONObject: ["status": "ok", "identity": identity, "fields": fields])
+        let facts = String(decoding: factData, as: UTF8.self)
+        // With json_object the live native endpoint returned one complete fact object inside an array.
+        let text = strictSearch ? facts : "[\(facts)]"
+        let native: [String: Any] = ["output": [
+            "choices": [["finish_reason": "stop", "message": ["content": [["text": text]]]]],
+            "search_info": ["search_results": [["index": 2, "url": "https://catalog.example/book"]]]
+        ]]
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        return (try JSONSerialization.data(withJSONObject: native), response)
     }
 }
 

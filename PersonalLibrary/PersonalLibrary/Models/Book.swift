@@ -69,6 +69,8 @@ final class Book {
     var status: ReadingStatus = ReadingStatus.idle
     var rating: Int?  // 1-5 星，无默认值
     var notes: String?
+    var wereadHighlights: String?
+    var wereadHighlightsCheckedAt: Date?
 
     // 时间
     var addedDate: Date = Date()
@@ -77,6 +79,8 @@ final class Book {
     var statusChangedDate: Date?  // 标记阅读状态的时间
 
     // 微信读书关联
+    /// 正向书架记录建立的连接归属，不含账号和凭据。
+    var wereadConnectionID: UUID?
     var wereadBookId: String?  // 微信读书 bookId，用于同步匹配
     var wereadProgress: Int = 0  // 微信读书阅读进度 (0-100)
     var wereadReadingHours: Double = 0  // 微信读书阅读时长（小时）
@@ -135,7 +139,7 @@ final class Book {
     /// 是否有有效封面数据（externalStorage 可能返回空 Data 而非 nil）
     var hasCoverData: Bool {
         guard let data = coverImageData else { return false }
-        return data.count >= 1024  // <1KB 视为损坏占位（历史写入过38字节坏数据），当作无封面以便重抓自愈
+        return !CoverImageProcessor.isUnreadableSmallCover(data)
     }
 
     /// 阅读进度百分比 (0.0 ~ 1.0)

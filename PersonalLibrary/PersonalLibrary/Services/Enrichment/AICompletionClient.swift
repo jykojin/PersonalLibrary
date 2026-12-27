@@ -9,6 +9,20 @@ struct AIChatMessage: Equatable, Sendable {
     let content: String
 }
 
+enum AIResponseJSON {
+    static func data(from content: String) -> Data {
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix("```"), text.hasSuffix("```"),
+              let first = text.firstIndex(where: \.isNewline),
+              let last = text.lastIndex(where: \.isNewline), first < last,
+              ["```", "```json"].contains(text[..<first].trimmingCharacters(in: .whitespaces).lowercased()),
+              text[text.index(after: last)...].trimmingCharacters(in: .whitespaces) == "```" else {
+            return Data(text.utf8)
+        }
+        return Data(text[text.index(after: first)..<last].utf8)
+    }
+}
+
 struct AICompletionRequest: Equatable, Sendable {
     let messages: [AIChatMessage]
     var requiresJSON: Bool = true
@@ -19,6 +33,8 @@ struct AICompletionRequest: Equatable, Sendable {
     var thinkingBudget: Int?
     var timeoutInterval: TimeInterval?
     var requiresSearchReferences: Bool = false
+    var requiresAnswerText: Bool = true
+    var retrievalFields: Set<EnrichmentField>?
 }
 
 struct AITokenUsage: Equatable, Sendable {
@@ -115,11 +131,23 @@ enum AIClientError: Error, Equatable, LocalizedError {
     case searchUnsupported
     case credentialDestinationMismatch
     case endpointUnavailable
-    case modelUnavailable
+    case modelUnavailable(statusCode: Int)
     case unauthorized
+    case forbidden
     case rateLimited(retryAfter: TimeInterval?)
     case server(statusCode: Int)
-    case invalidResponse
+    case unexpectedStatus(Int)
+    case nonHTTPResponse
+    case emptyResponseBody
+    case invalidJSON
+    case incompatibleModelList
+    case incompatibleCompletion
+    case missingChoices
+    case providerReportedError
+    case emptyContent
+    case invalidSearchReferences
+    case nonpositiveReferenceIndex
+    case duplicateReferenceIndex
     case requestTooLarge
     case responseTooLarge
 
@@ -127,12 +155,24 @@ enum AIClientError: Error, Equatable, LocalizedError {
         switch self {
         case .searchUnsupported: return "当前配置不支持联网检索"
         case .credentialDestinationMismatch: return "API Key 不属于当前平台或接口地址，请重新输入"
-        case .endpointUnavailable: return "AI 接口地址不可用"
-        case .modelUnavailable: return "所选模型不存在或当前账号不可用"
-        case .unauthorized: return "API Key 或权限无效"
-        case .rateLimited: return "请求过于频繁，请稍后重试"
+        case .endpointUnavailable: return "未找到配置的接口（HTTP 404）"
+        case .modelUnavailable(let code): return "平台报告所选模型不可用（HTTP \(code)）"
+        case .unauthorized: return "平台未接受身份凭证（HTTP 401），请检查 API Key"
+        case .forbidden: return "平台拒绝访问（HTTP 403），请检查账号或模型权限"
+        case .rateLimited: return "请求过于频繁（HTTP 429），请稍后重试"
         case .server(let code): return "AI 服务错误（HTTP \(code)）"
-        case .invalidResponse: return "AI 服务返回了无效数据"
+        case .unexpectedStatus(let code): return "平台未接受本次请求（HTTP \(code)）"
+        case .nonHTTPResponse: return "接口没有返回 HTTP 响应"
+        case .emptyResponseBody: return "平台没有返回响应正文"
+        case .invalidJSON: return "平台响应不是可解析的 JSON"
+        case .incompatibleModelList: return "模型列表的响应格式与所选接口不兼容"
+        case .incompatibleCompletion: return "平台的回复结构与所选接口不兼容"
+        case .missingChoices: return "平台没有返回可读取的模型回答"
+        case .providerReportedError: return "平台在响应中报告了错误，没有返回候选回复"
+        case .emptyContent: return "模型的回复没有正文"
+        case .invalidSearchReferences: return "平台的联网来源列表格式不符合要求"
+        case .nonpositiveReferenceIndex: return "平台的联网来源编号必须是正整数"
+        case .duplicateReferenceIndex: return "平台的联网来源编号重复，无法确定引用对应的网页"
         case .requestTooLarge: return "发送给 AI 的内容过长，请精简图书信息后重试"
         case .responseTooLarge: return "AI 服务响应过大"
         }
@@ -173,9 +213,7 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
         let data = try await send(request)
         struct ModelsResponse: Decodable { let data: [Model] }
         struct Model: Decodable { let id: String }
-        guard let response = try? JSONDecoder().decode(ModelsResponse.self, from: data) else {
-            throw AIClientError.invalidResponse
-        }
+        let response = try Self.decode(ModelsResponse.self, from: data, formatError: .incompatibleModelList)
         let recommendedModel = config.platform.recommendedModel
         return Set(response.data.map(\.id))
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -192,10 +230,13 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
         guard config.apiKeyDestinationID == config.credentialDestinationID else {
             throw AIClientError.credentialDestinationMismatch
         }
-        guard !completion.requiresSearchReferences || config.supportsBailianSearchReferences else {
-            throw AIClientError.searchUnsupported
+        let url: URL
+        if completion.requiresSearchReferences {
+            guard let nativeURL = config.bailianSearchReferencesURL else { throw AIClientError.searchUnsupported }
+            url = nativeURL
+        } else {
+            url = try AIEndpointPolicy.appending("chat/completions", to: config.endpoint)
         }
-        let url = try AIEndpointPolicy.appending("chat/completions", to: config.endpoint)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = completion.timeoutInterval ?? completionTimeoutInterval
@@ -203,13 +244,18 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         var model = config.model
+        let usesTextBlocks = completion.requiresSearchReferences && config.usesBailianMultimodalSearchReferences
         var body: [String: Any] = [
             "model": model,
             "messages": completion.messages.map { ["role": $0.role, "content": $0.content] },
             "temperature": completion.temperature
         ]
         if completion.requiresJSON {
-            body["response_format"] = ["type": "json_object"]
+            if usesTextBlocks, let fields = completion.retrievalFields {
+                body["response_format"] = AIEnrichmentContract.strictRetrievalFormat(for: fields)
+            } else {
+                body["response_format"] = ["type": "json_object"]
+            }
         }
         if let maximumCompletionTokens = completion.maximumCompletionTokens {
             body["max_completion_tokens"] = maximumCompletionTokens
@@ -246,13 +292,15 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
                 "forced_search": true, "enable_source": true,
                 "enable_citation": true, "citation_format": "[ref_<number>]"
             ]
+            let messages: [[String: Any]] = completion.messages.map { message in
+                let content: Any = usesTextBlocks ? [["text": message.content]] as Any : message.content
+                return ["role": message.role, "content": content]
+            }
             body = [
                 "model": model,
-                "input": ["messages": completion.messages.map { ["role": $0.role, "content": $0.content] }],
+                "input": ["messages": messages],
                 "parameters": parameters
             ]
-            // The exact endpoint gate above prevents moving a custom/other-region credential.
-            request.url = URL(string: "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation")!
         }
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         guard bodyData.count <= AITextBudget.maximumRequestBytes else {
@@ -264,7 +312,21 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
         struct CompletionEnvelope: Decodable {
             struct Choice: Decodable {
                 struct Message: Decodable {
-                    let content: String?
+                    enum Content: Decodable {
+                        case string(String)
+                        case textBlocks([TextBlock])
+                        struct TextBlock: Decodable { let text: String }
+
+                        init(from decoder: Decoder) throws {
+                            let value = try decoder.singleValueContainer()
+                            if let text = try? value.decode(String.self) {
+                                self = .string(text)
+                            } else {
+                                self = .textBlocks(try value.decode([TextBlock].self))
+                            }
+                        }
+                    }
+                    let content: Content?
                 }
                 let message: Message
                 let finishReason: String?
@@ -298,7 +360,7 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
                     let searchResults: [Result]?
                     enum CodingKeys: String, CodingKey { case searchResults = "search_results" }
                 }
-                let choices: [Choice]
+                let choices: [Choice]?
                 let searchInfo: SearchInfo?
                 enum CodingKeys: String, CodingKey {
                     case choices
@@ -309,26 +371,40 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
             let output: NativeOutput?
             let usage: Usage?
         }
-        guard let response = try? JSONDecoder().decode(CompletionEnvelope.self, from: data),
-              let choice = (completion.requiresSearchReferences ? response.output?.choices : response.choices)?.first else {
-            throw AIClientError.invalidResponse
+        let response = try Self.decode(CompletionEnvelope.self, from: data, formatError: .incompatibleCompletion)
+        guard let choice = (completion.requiresSearchReferences ? response.output?.choices : response.choices)?.first else {
+            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let error = object["error"] as? [String: Any], error["code"] != nil || error["message"] != nil {
+                throw AIClientError.providerReportedError
+            }
+            throw AIClientError.missingChoices
         }
         var searchReferences: [String: String]?
         if completion.requiresSearchReferences {
             var references: [String: String] = [:]
-            for source in response.output?.searchInfo?.searchResults ?? [] {
+            let results = response.output?.searchInfo?.searchResults
+            if !completion.requiresAnswerText, results == nil {
+                AppLogger.warning("百炼响应未包含 search_info.search_results", category: "AIConnectionTest")
+            }
+            for source in results ?? [] {
                 let key = "[ref_\(source.index)]"
-                guard source.index > 0, references[key] == nil else {
-                    throw AIClientError.invalidResponse
-                }
+                guard source.index > 0 else { throw AIClientError.nonpositiveReferenceIndex }
+                guard references[key] == nil else { throw AIClientError.duplicateReferenceIndex }
                 references[key] = source.url
             }
             searchReferences = references
         }
         let finishReason = AICompletionFinishReason(rawValue: choice.finishReason)
-        let content = choice.message.content ?? ""
-        guard !content.isEmpty || finishReason == .length else {
-            throw AIClientError.invalidResponse
+        let content: String
+        switch choice.message.content {
+        case .string(let text): content = text
+        case .textBlocks(let blocks):
+            guard usesTextBlocks else { throw AIClientError.incompatibleCompletion }
+            content = blocks.map(\.text).joined()
+        case nil: content = ""
+        }
+        guard !completion.requiresAnswerText || !content.isEmpty || finishReason == .length else {
+            throw AIClientError.emptyContent
         }
         return AICompletionResponse(
             content: content,
@@ -342,22 +418,48 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
         )
     }
 
+    private static func decode<Response: Decodable>(
+        _ type: Response.Type, from data: Data, formatError: AIClientError
+    ) throws -> Response {
+        guard !data.isEmpty else { throw AIClientError.emptyResponseBody }
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch let error as DecodingError {
+            let context: DecodingError.Context
+            switch error {
+            case .dataCorrupted(let detail) where detail.codingPath.isEmpty:
+                throw AIClientError.invalidJSON
+            case .dataCorrupted(let detail), .keyNotFound(_, let detail),
+                 .typeMismatch(_, let detail), .valueNotFound(_, let detail):
+                context = detail
+            @unknown default:
+                throw formatError
+            }
+            if context.codingPath.contains(where: { $0.stringValue == "search_info" }) {
+                throw AIClientError.invalidSearchReferences
+            }
+            throw formatError
+        }
+    }
+
     private func send(_ request: URLRequest) async throws -> Data {
-        for attempt in 0..<maximumRequestAttempts {
+        var attempt = 0
+        while true {
+            attempt += 1
             let dataAndResponse: (Data, URLResponse)
             do {
                 dataAndResponse = try await httpClient.data(for: request)
             } catch HTTPDataClientError.responseTooLarge {
                 throw AIClientError.responseTooLarge
             } catch let error as URLError where error.code == .networkConnectionLost {
-                guard attempt + 1 < maximumRequestAttempts else { throw error }
+                guard attempt < maximumRequestAttempts else { throw error }
                 try Task.checkCancellation()
-                AppLogger.warning("AI 请求连接中断(-1005)，立即重试 attempt=\(attempt + 2)", category: "AIEnrichment")
+                AppLogger.warning("AI 请求连接中断(-1005)，立即重试 attempt=\(attempt + 1)", category: "AIEnrichment")
                 continue
             }
             let (data, response) = dataAndResponse
             guard data.count <= maximumResponseBytes else { throw AIClientError.responseTooLarge }
-            guard let response = response as? HTTPURLResponse else { throw AIClientError.invalidResponse }
+            guard let response = response as? HTTPURLResponse else { throw AIClientError.nonHTTPResponse }
             if let originalURL = request.url, let finalURL = response.url,
                !AIEndpointPolicy.allowsRedirect(from: originalURL, to: finalURL) {
                 throw AIEndpointPolicyError.privateOrReservedHost
@@ -365,13 +467,15 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
             switch response.statusCode {
             case 200..<300:
                 return data
-            case 401, 403:
+            case 401:
                 throw AIClientError.unauthorized
+            case 403:
+                throw AIClientError.forbidden
             case 429:
                 let delay = AIRetryDelayPolicy.parse(
                     response.value(forHTTPHeaderField: "Retry-After")
                 )
-                if attempt + 1 < maximumRequestAttempts {
+                if attempt < maximumRequestAttempts {
                     let wait = AIRetryDelayPolicy.bounded(delay)
                     AppLogger.warning("AI 请求被限流(429)，等待 \(wait)s 后重试", category: "AIEnrichment")
                     try await Task.sleep(for: .seconds(wait))
@@ -382,19 +486,18 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
                 throw AIClientError.server(statusCode: response.statusCode)
             case 400, 422:
                 if Self.isModelUnavailableResponse(data) {
-                    throw AIClientError.modelUnavailable
+                    throw AIClientError.modelUnavailable(statusCode: response.statusCode)
                 }
-                throw AIClientError.invalidResponse
+                throw AIClientError.unexpectedStatus(response.statusCode)
             case 404:
                 if Self.isModelUnavailableResponse(data) {
-                    throw AIClientError.modelUnavailable
+                    throw AIClientError.modelUnavailable(statusCode: response.statusCode)
                 }
                 throw AIClientError.endpointUnavailable
             default:
-                throw AIClientError.invalidResponse
+                throw AIClientError.unexpectedStatus(response.statusCode)
             }
         }
-        throw AIClientError.invalidResponse
     }
 
     private static func isModelUnavailableResponse(_ data: Data) -> Bool {
@@ -413,15 +516,14 @@ struct OpenAICompatibleAIClient: AICompletionClient, Sendable {
             "model_not_found", "model_not_exist", "invalid_model",
             "unsupported_model", "model_not_available"
         ]
-        if knownCodes.contains(where: normalizedCode.contains) {
+        if knownCodes.contains(normalizedCode) {
             return true
         }
-        let unavailableTerms = [
-            "not found", "does not exist", "not exist", "not available",
-            "not support", "unsupported", "invalid", "不存在", "不可用", "不支持"
+        let unavailablePhrases = [
+            "model not found", "model does not exist", "model not exist", "model is not available",
+            "model not available", "no such model", "模型不存在", "模型不可用"
         ]
-        return (normalizedMessage.contains("model") || normalizedMessage.contains("模型"))
-            && unavailableTerms.contains(where: normalizedMessage.contains)
+        return unavailablePhrases.contains(where: normalizedMessage.contains)
     }
 }
 
@@ -454,7 +556,11 @@ struct AIConnectionTestService {
     private let maximumAttempts: Int
     private let attemptTimeout: Duration
 
-    init(store: AIConfigStore = .shared, completionTimeoutInterval: TimeInterval = 12) {
+    init(
+        store: AIConfigStore = .shared,
+        completionTimeoutInterval: TimeInterval = 12,
+        httpClient: any HTTPDataClient = SecureAIHTTPDataClient()
+    ) {
         self.store = store
         self.maximumAttempts = 2
         self.attemptTimeout = .seconds(completionTimeoutInterval)
@@ -463,20 +569,23 @@ struct AIConnectionTestService {
         }
         self.probe = { config in
             let client = OpenAICompatibleAIClient(
+                httpClient: httpClient,
                 completionTimeoutInterval: completionTimeoutInterval,
                 maximumRequestAttempts: 1
             )
-            if AISearchCapabilityProbe.usesBailianEvidence(for: config) {
+            let requiresReferences = config.usesBailianMultimodalSearchReferences
+            if requiresReferences || AISearchCapabilityProbe.usesBailianEvidence(for: config) {
                 let response = try await client.complete(
-                    request: AISearchCapabilityProbe.bailianRequest(),
+                    request: AISearchCapabilityProbe.bailianRequest(requiresSearchReferences: requiresReferences),
                     config: config
                 )
                 _ = try AISearchCapabilityProbe.validateBailian(
                     response,
-                    endpoint: config.endpoint
+                    endpoint: config.endpoint,
+                    requiresSearchReferences: requiresReferences
                 )
             } else {
-                let challenge = try await AISearchCapabilityProbe.fetchChallenge()
+                let challenge = try await AISearchCapabilityProbe.fetchChallenge(httpClient: httpClient)
                 let response = try await client.complete(
                     request: AISearchCapabilityProbe.request(for: challenge),
                     config: config
@@ -704,11 +813,15 @@ struct AISearchCapabilityChallenge: Equatable, Sendable {
 enum AISearchCapabilityProbeError: Error, LocalizedError {
     case challengeUnavailable
     case invalidEvidence
+    case noProviderSearchResults
+    case noExternalSearchResults
 
     var errorDescription: String? {
         switch self {
         case .challengeUnavailable: return "无法取得联网验证随机信标"
         case .invalidEvidence: return "模型未返回可验证的联网检索证据"
+        case .noProviderSearchResults: return "已连接百炼，但平台本次没有返回搜索结果，请稍后重试"
+        case .noExternalSearchResults: return "百炼返回了搜索结果，但其中没有可验证的外部网页"
         }
     }
 }
@@ -728,36 +841,56 @@ enum AISearchCapabilityProbe {
             && endpoint.query == nil
     }
 
-    static func bailianRequest() -> AICompletionRequest {
-        AICompletionRequest(
-            messages: [AIChatMessage(
-                role: "user",
-                content: """
+    static func bailianRequest(requiresSearchReferences: Bool = false) -> AICompletionRequest {
+        let prompt: String
+        if requiresSearchReferences {
+            prompt = "请联网搜索国际 ISBN 中心（International ISBN Agency）的官方网站，简短回答网站名称。"
+        } else {
+            prompt = """
                 请实际联网搜索关键词“International ISBN Agency ISBN”。
                 只需使用搜索结果中的 URL，不要尝试打开网页正文。
                 只返回一个 JSON object：
                 {"status":"ok","sources":["至少一个本次搜索结果中的外部 http/https URL"]}
-                status 必须精确为 "ok"，sources 必须是 URL 字符串数组。不得仅凭记忆，不得编造来源。
+                status 必须精确为 "ok"，sources 必须是字符串数组。不得仅凭记忆，不得编造来源。
                 """
-            )],
-            requiresJSON: true,
+        }
+        return AICompletionRequest(
+            messages: [AIChatMessage(role: "user", content: prompt)],
+            requiresJSON: !requiresSearchReferences,
             temperature: 0,
             maximumOutputTokens: 256,
-            enableThinking: false
+            enableThinking: false,
+            requiresSearchReferences: requiresSearchReferences,
+            requiresAnswerText: !requiresSearchReferences
         )
     }
 
     static func validateBailian(
         _ response: AICompletionResponse,
-        endpoint: URL
+        endpoint: URL,
+        requiresSearchReferences: Bool = false
     ) throws -> [URL] {
-        guard let inputTokens = response.usage.input,
-              inputTokens >= minimumBailianSearchInputTokens,
-              let data = jsonData(from: response.content),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if requiresSearchReferences {
+            guard let references = response.searchReferences, !references.isEmpty else {
+                AppLogger.warning("百炼联网检测：平台搜索结果为空", category: "AIConnectionTest")
+                throw AISearchCapabilityProbeError.noProviderSearchResults
+            }
+            let sources = references.values.compactMap(URL.init(string:)).filter {
+                AIResearchSourceValidator.isAllowed($0, endpoint: endpoint)
+            }
+            guard !sources.isEmpty else {
+                AppLogger.warning("百炼联网检测：平台返回 \(count: references.count) 条结果，有效外部网页为 0", category: "AIConnectionTest")
+                throw AISearchCapabilityProbeError.noExternalSearchResults
+            }
+            AppLogger.info("百炼联网检测通过，有效外部网页数=\(count: sources.count)", category: "AIConnectionTest")
+            return sources
+        }
+        let data = AIResponseJSON.data(from: response.content)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["status"] as? String == "ok",
-              let sourceStrings = object["sources"] as? [String],
-              let sources = AIResearchSourceValidator.validate(sourceStrings, endpoint: endpoint) else {
+              let reportedSources = object["sources"] as? [String],
+              let inputTokens = response.usage.input, inputTokens >= minimumBailianSearchInputTokens,
+              let sources = AIResearchSourceValidator.validate(reportedSources, endpoint: endpoint) else {
             throw AISearchCapabilityProbeError.invalidEvidence
         }
         return sources
@@ -806,8 +939,8 @@ enum AISearchCapabilityProbe {
         challenge: AISearchCapabilityChallenge,
         endpoint: URL
     ) throws -> [URL] {
-        guard let data = jsonData(from: content),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let data = AIResponseJSON.data(from: content)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["status"] as? String == "ok",
               object["round"] as? Int == challenge.round,
               let randomness = object["randomness"] as? String,
@@ -822,19 +955,6 @@ enum AISearchCapabilityProbe {
             throw AISearchCapabilityProbeError.invalidEvidence
         }
         return sources
-    }
-
-    private static func jsonData(from content: String) -> Data? {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        var lines = trimmed.components(separatedBy: .newlines)
-        if lines.count >= 3,
-           ["```", "```json"].contains(lines[0].lowercased()),
-           lines[lines.count - 1] == "```" {
-            lines.removeFirst()
-            lines.removeLast()
-            return lines.joined(separator: "\n").data(using: .utf8)
-        }
-        return trimmed.data(using: .utf8)
     }
 
     private static func normalizedPath(_ url: URL) -> String {

@@ -1,10 +1,136 @@
 import Foundation
 import Testing
+import SwiftUI
 import UIKit
 @testable import PersonalLibrary
 
 @Suite("Enrichment Entry Integration Tests")
 struct EnrichmentEntryIntegrationTests {
+    @Test("查询详情只列出已采用字段的不同来源页面")
+    func adoptedFieldEvidence() throws {
+        let original = BookDraft(title: "测试图书", author: "测试作者")
+        var found = original
+        found.publisher = "资料出版社"
+        found.translator = "资料译者"
+        found.price = "20"
+        let first = try #require(URL(string: "https://catalog.example/books/1"))
+        let second = try #require(URL(string: "https://catalog.example/books/2"))
+        let localFile = URL(fileURLWithPath: "/fixture/catalogue.html")
+        let outcome = EnrichmentOutcome(originalDraft: original, draft: found,
+            evidence: [.publisher: [first, first, localFile, second], .translator: [first], .price: [second]])
+        var current = original
+        current.translator = "手填译者"
+        let report = WeReadFormReport(filledFields: ["定价"])
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome.rebased(on: current), weRead: report)
+        #expect(feedback.sourceLinks.map(\.field) == [.publisher, .publisher])
+        #expect(feedback.sourceLinks.map(\.url) == [first, second])
+    }
+
+    @Test("打开 Web 导入会沿用设置页登录，过期才回到扫码，网络错误可重试")
+    func resumeWebImportSession() async throws {
+        let http = ImportShelfHTTP()
+        let web = WeReadService(httpClient: http, session: CredentialStorageFixture().launch(key: KeychainService.wereadCookieKey))
+        let unopened = WeReadImportSession(provider: web, service: web)
+        guard case .needsLogin = await unopened.openShelf(mode: .web) else {
+            Issue.record("未登录时应提示扫码"); return
+        }
+        #expect(await http.calls == 0)
+        try await web.setCookies("wr_vid=100; wr_skey=fixture")
+        let session = WeReadImportSession(provider: web, service: web)
+        let id = session.generation
+        guard case .loaded(let items) = await session.openShelf(mode: .web) else {
+            Issue.record("已登录用户未看到原连接书架"); return
+        }
+        #expect(items.map(\.id) == ["book1"])
+        await http.respond(with: 503)
+        guard case .failed = await session.openShelf(mode: .web) else {
+            Issue.record("网络错误应保留重试入口"); return
+        }
+        await http.respond(with: 200)
+        guard case .loaded = await session.openShelf(mode: .web) else {
+            Issue.record("重试后应恢复书架"); return
+        }
+        #expect(web.authorizationGeneration == id)
+        await http.respond(with: 401)
+        guard case .needsLogin = await session.openShelf(mode: .web) else {
+            Issue.record("认证失效应回到登录"); return
+        }
+    }
+
+    @Test("微信书架预览通过封面下载器取图")
+    @MainActor func importRowUsesCoverDownloader() async throws {
+        var requested: [String] = []
+        var cancelledFirst = false
+        let first = URL(fileURLWithPath: "/fixture/first-cover.jpg").absoluteString
+        let second = URL(fileURLWithPath: "/fixture/second-cover.jpg").absoluteString
+        func row(cover: String) -> WeReadBookRow {
+            WeReadBookRow(item: .init(id: "book", title: "合成书", author: "作者", cover: cover),
+                downloadCover: { url in
+                    requested.append(url)
+                    if url == first {
+                        do { try await Task.sleep(for: .seconds(15)) }
+                        catch { cancelledFirst = Task.isCancelled }
+                    }
+                    return nil
+                }, onToggle: {})
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: row(cover: first))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        for _ in 0..<80 where requested.isEmpty { try await Task.sleep(for: .milliseconds(25)) }
+        try #require(requested == [first])
+        host.rootView = row(cover: second)
+        for _ in 0..<80 where !cancelledFirst || requested.count < 2 { try await Task.sleep(for: .milliseconds(25)) }
+        #expect(cancelledFirst)
+        #expect(requested == [first, second])
+    }
+
+    @Test("补全中的预览跟随当前表单，输入到一半的数字和换书后的结果不显示")
+    func previewRespectsCurrentFormAndIdentity() throws {
+        let original = BookDraft(title: "", author: "", isbn: "9787516125250")
+        var found = original
+        found.title = "问道"
+        found.publisher = "中国社会科学出版社"
+        found.totalPages = 670
+        found.publishDate = PublicationDateParser.parse("2013-06")
+        let pending = EnrichmentOutcome(originalDraft: original, draft: found)
+        var form = original
+        form.publisher = "手动填写"
+        let preview = try #require(EnrichmentFactsPreview(pending, for: form, pageText: "6?", publicationDateText: "201"))
+        #expect(preview.fields.map(\.id) == [.title])
+        #expect(preview.fields.map(\.value) == ["问道"])
+        form.isbn = "9787559860774"
+        #expect(EnrichmentFactsPreview(pending, for: form, pageText: "") == nil)
+    }
+
+    @Test("身份对照只出现在可展开的本机详情，长书名会截短")
+    func identityComparisonStaysInLocalDetails() throws {
+        let draft = BookDraft(title: "当前书名", author: "共同作者")
+        let candidate = String(repeating: "长", count: 81) + "末尾标记"
+        let comparison = try #require(BookIdentityMatcher.mismatchReason(
+            requestedTitle: draft.title, requestedAuthor: draft.author, requestedISBN: nil,
+            candidateTitle: candidate, candidateAuthor: draft.author, candidateISBN: nil
+        ))
+        let reason = "身份不匹配：书名不一致"
+        let outcome = EnrichmentOutcome(
+            originalDraft: draft, draft: draft, aiStatus: .validationRejected(reason),
+            aiIssues: [.init(stage: .facts, reason: reason, recovery: .checkBookIdentity, comparison: comparison)]
+        )
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+        #expect(feedback.identityComparisonDetails == [
+            "核实书目 · 书名不一致\n当前书目：当前书名\n候选书目：" + String(repeating: "长", count: 80) + "…"
+        ])
+        #expect(![feedback.headline, feedback.issue, feedback.nextStep, feedback.aiStatusDetail, outcome.aiStatus.displayText]
+            .compactMap { $0 }.contains { $0.contains(draft.title) || $0.contains("末尾标记") })
+        var summary = EnrichmentBatchSummary(totalCount: 1)
+        summary.record(outcome)
+        #expect(!summary.message.contains(draft.title))
+        #expect(!summary.message.contains("末尾标记"))
+    }
+
     @Test("页面消失不取消补全，取消必须来自明确用户操作")
     func viewDisappearanceDoesNotCancelEnrichment() {
         #expect(!EnrichmentTaskLifecyclePolicy.shouldCancelOnDisappear(isSceneActive: false))
@@ -47,7 +173,12 @@ struct EnrichmentEntryIntegrationTests {
         enriched.bookDescription = "候选图书简介"
         enriched.authorDescription = "候选作者简介"
         enriched.aiIntroduction = "候选 AI简介"
-        let outcome = EnrichmentOutcome(originalDraft: original, draft: enriched)
+        let outcome = EnrichmentOutcome(
+            originalDraft: original, draft: enriched,
+            sourceReports: [.init(source: .goodreads, status: .found)],
+            fieldSources: [.translator: "当当", .publisher: "豆瓣"],
+            evidence: [.aiIntroduction: [URL(string: "https://example.org/catalogue")!]]
+        )
         var formNow = original
         formNow.publisher = "用户刚刚输入的出版社"
 
@@ -61,6 +192,107 @@ struct EnrichmentEntryIntegrationTests {
         #expect(rebased.draft.authorDescription == "候选作者简介")
         #expect(rebased.draft.aiIntroduction == "候选 AI简介")
         #expect(!rebased.changedFields.contains(.publisher))
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: rebased)
+        #expect(feedback.filledFields == ["译者", "出版日期", "图书简介", "作者简介", "AI简介"])
+        #expect(feedback.fieldsWithSources == ["译者（当当）", "出版日期", "图书简介", "作者简介", "AI简介（AI 联网检索）"])
+        #expect(feedback.preservedFields == ["出版社"])
+    }
+
+    @Test("编辑页部分成功：本地作者简介已填，AI 缺少回复时说明具体步骤，支持先保存再重试")
+    func explainsPartialSuccessAndInvalidAIResponse() async {
+        let original = BookDraft(
+            title: "示例图书", author: "示例作者", translator: "示例译者",
+            publisher: "示例出版社", publishDate: Date(), totalPages: 240,
+            price: "¥48.00", bookDescription: "已有图书简介"
+        )
+        let coordinator = EnrichmentCoordinator(
+            metadataLookup: SequentialBookMetadataLookup(sources: []),
+            aiEnricher: AIEnrichmentService(
+                client: MissingChoicesAIClient(),
+                config: AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")
+            )
+        )
+        let outcome = await coordinator.enrich(original, mode: .full, localAuthorDescription: "已有作者资料")
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome.rebased(on: original))
+
+        #expect(feedback.headline == "部分补全，已填入 1 项")
+        #expect(feedback.fieldsWithSources == ["作者简介（本地书库）"])
+        #expect(feedback.issue == "AI 简介未生成。\(AIClientError.missingChoices.localizedDescription)")
+        #expect(feedback.aiStatusDetail == nil)
+        #expect(feedback.saveNotice?.contains("保存") == true)
+        #expect(feedback.nextStep?.contains("重试") == true)
+        #expect(feedback.nextStep?.contains("核对书名") == false)
+        #expect(feedback.showsConfigurationLink)
+    }
+
+    @Test("简介正文未通过校验时说明具体原因，并提示重新生成")
+    func rejectedIntroductionOffersRegeneration() {
+        let draft = BookDraft(title: "中国思想史", author: "葛兆光")
+        let reason = AIIntroductionValidationError.missingBookTitle.localizedDescription
+        let outcome = EnrichmentOutcome(
+            originalDraft: draft, draft: draft, aiStatus: .validationRejected(reason),
+            aiIssues: [.init(stage: .introduction, reason: reason, recovery: .retryContent)],
+            rejections: [.aiIntroduction: reason]
+        )
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome, mode: .aiIntroductionOnly)
+
+        #expect(feedback.headline == "生成的 AI 简介未通过校验")
+        #expect(feedback.issue == reason)
+        #expect(feedback.nextStep == "可点「AI 智能补全」重新生成简介。")
+        #expect(!feedback.showsConfigurationLink)
+    }
+
+    @Test("书目内容和简介连接同时失败时，保留各阶段原因及连接处理入口")
+    func contentAndConnectionFailuresKeepBothReasons() {
+        let draft = BookDraft(title: "西方哲学十五讲", author: "张志伟")
+        let outcome = EnrichmentOutcome(
+            originalDraft: draft, draft: draft, aiStatus: .retryableFailure("请求超时"),
+            aiIssues: [
+                .init(stage: .facts, reason: "书目格式有误", recovery: .retryContent),
+                .init(stage: .introduction, reason: "请求超时", recovery: .retry)
+            ]
+        )
+        let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+        #expect(feedback.issue?.contains("有书目资料未能核实。书目格式有误") == true)
+        #expect(feedback.issue?.contains("AI 简介未生成。请求超时") == true)
+        #expect(feedback.showsConfigurationLink)
+        #expect(feedback.nextStep?.contains("测试连接") == true)
+    }
+
+    @Test("表单提示区分匹配无资料、校验失败和手动停止，并保留部分结果")
+    func distinguishesEmptyAndPartialFormResults() {
+        let draft = BookDraft(title: "示例图书", author: "示例作者")
+        let noData = EnrichmentOutcome(originalDraft: draft, draft: draft, aiStatus: .noNewFields)
+        let matched = EnrichmentFormResult(outcome: noData, applied: noData)
+        #expect(matched.headline.contains("已匹配"))
+        #expect(matched.issue == nil)
+
+        var invalid = noData
+        invalid.aiStatus = .validationRejected("资料来自其他版本")
+        let rejected = EnrichmentFormResult(outcome: invalid, applied: invalid)
+        #expect(rejected.issue?.contains("资料来自其他版本") == true)
+
+        var cancelled = noData
+        cancelled.draft.publisher = "示例出版社"
+        cancelled.termination = .cancelled
+        cancelled.sourceReports = [.init(source: .douban, status: .retryableFailure("请求超时"))]
+        let weRead = WeReadFormReport(detail: "已查询", filledFields: ["ISBN"], savedReadingFields: ["阅读进度"])
+        let stopped = EnrichmentFormResult(outcome: cancelled, applied: cancelled, weRead: weRead)
+        #expect(stopped.issue == nil)
+        #expect(stopped.weRead?.savedReadingFields == ["阅读进度"])
+        #expect(stopped.headline == "补全已停止")
+        #expect(stopped.filledFields == ["ISBN", "出版社"])
+        #expect(stopped.fieldsWithSources == ["ISBN（微信读书）", "出版社"])
+
+        let changedIdentity = EnrichmentFormResult.identityChanged(current: draft, weRead: weRead)
+        #expect(changedIdentity.filledFields.isEmpty)
+        #expect(changedIdentity.savedReadingNotice?.contains("原书") == true)
+
+        let brokenSource = EnrichmentOutcome(
+            originalDraft: draft, draft: draft,
+            sourceReports: [.init(source: .douban, status: .fatalFailure("配置无效"))]
+        )
+        #expect(EnrichmentFormResult(outcome: brokenSource, applied: brokenSource).issue == "豆瓣查询中断。配置无效")
     }
 
     @Test("添加页可用书名或 ISBN 任一锚点启动补全")
@@ -94,10 +326,10 @@ struct EnrichmentEntryIntegrationTests {
     func exposesAIIssueForEntryPresentation() {
         let draft = BookDraft(title: "示例图书", author: "示例作者")
         let cases: [(LookupSourceStatus, String)] = [
-            (.retryableFailure("网络超时"), "稍后可重试: 网络超时"),
-            (.fatalFailure("API Key 或权限无效"), "失败: API Key 或权限无效"),
-            (.validationRejected("来源不足"), "验证拒绝: 来源不足"),
-            (.error("响应异常"), "出错: 响应异常")
+            (.retryableFailure("网络超时"), "AI 查询中断，可稍后重试。网络超时"),
+            (.fatalFailure("API Key 或权限无效"), "AI 查询中断。API Key 或权限无效"),
+            (.validationRejected("来源不足"), "未采用的 AI 结果：来源不足"),
+            (.error("响应异常"), "AI 查询中断。响应异常")
         ]
 
         for (status, expected) in cases {
@@ -106,11 +338,32 @@ struct EnrichmentEntryIntegrationTests {
                 draft: draft,
                 aiStatus: status
             )
-            #expect(outcome.aiIssueDescription == expected)
+            #expect(EnrichmentFormResult(outcome: outcome, applied: outcome).issue == expected)
         }
 
-        #expect(EnrichmentOutcome(originalDraft: draft, draft: draft, aiStatus: .notFound).aiIssueDescription == nil)
-        #expect(EnrichmentOutcome(originalDraft: draft, draft: draft, aiStatus: .found).aiIssueDescription == nil)
+        for status in [LookupSourceStatus.notFound, .found] {
+            let outcome = EnrichmentOutcome(originalDraft: draft, draft: draft, aiStatus: status)
+            #expect(EnrichmentFormResult(outcome: outcome, applied: outcome).issue == nil)
+        }
+    }
+
+    @Test("书目身份或配置错误分别给出对应的下一步")
+    func guidesCorrectionByCause() {
+        let draft = BookDraft(title: "书名", author: "作者")
+        let cases: [(AIEnrichmentRecovery, String)] = [
+            (.checkBookIdentity, "核对书名"),
+            (.checkConfiguration, "模型和 API Key")
+        ]
+        for (recovery, hint) in cases {
+            let outcome = EnrichmentOutcome(
+                originalDraft: draft, draft: draft,
+                aiStatus: .validationRejected("本阶段未完成"),
+                aiIssues: [AIEnrichmentIssue(stage: .facts, reason: "本阶段未完成", recovery: recovery)]
+            )
+            let feedback = EnrichmentFormResult(outcome: outcome, applied: outcome)
+            #expect(feedback.nextStep?.contains(hint) == true)
+            #expect(feedback.aiStatusDetail == nil)
+        }
     }
 
     @Test("单本表单累计普通与 AI 终态并在保存时写完成标记")
@@ -169,6 +422,14 @@ struct EnrichmentEntryIntegrationTests {
     }
 }
 
+private struct MissingChoicesAIClient: AICompletionClient {
+    func listModels(config: AIConfig) async throws -> [AIModelOption] { [] }
+
+    func complete(request: AICompletionRequest, config: AIConfig) async throws -> AICompletionResponse {
+        throw AIClientError.missingChoices
+    }
+}
+
 @MainActor
 private final class RecordingBackgroundTaskManager: EnrichmentBackgroundTaskManaging {
     private var expirationHandler: (@MainActor @Sendable () -> Void)?
@@ -211,5 +472,19 @@ private actor BackgroundOperationGate {
     func release() {
         releaseContinuation?.resume()
         releaseContinuation = nil
+    }
+}
+
+private actor ImportShelfHTTP: HTTPDataClient {
+    private var status = 200
+    private(set) var calls = 0
+
+    func respond(with status: Int) { self.status = status }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        calls += 1
+        let body = Data(#"{"books":[{"bookId":"book1","title":"合成书"}]}"#.utf8)
+        let response = HTTPURLResponse(url: try #require(request.url), statusCode: status, httpVersion: nil, headerFields: nil)!
+        return (body, response)
     }
 }

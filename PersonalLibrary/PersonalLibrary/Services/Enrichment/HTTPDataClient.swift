@@ -634,16 +634,19 @@ private final class NetworkAIHTTPExchange: @unchecked Sendable {
 }
 
 final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
+    private let purpose: PinnedHTTPPurpose
     private let hostResolver: any AIHostAddressResolving
     private let pinnedTransport: any AIPinnedHTTPTransport
     private let maximumResponseBytes: Int
 
     init(
         maximumResponseBytes: Int = 2_000_000,
+        purpose: PinnedHTTPPurpose = .aiEndpoint,
         hostResolver: any AIHostAddressResolving = SystemAIHostResolver(),
         transport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport()
     ) {
         let maximumResponseBytes = max(0, maximumResponseBytes)
+        self.purpose = purpose
         self.hostResolver = hostResolver
         self.pinnedTransport = transport
         self.maximumResponseBytes = maximumResponseBytes
@@ -651,16 +654,24 @@ final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         var currentRequest = request
+        if purpose.isCover {
+            // An image redirect can cross origins. Each hop uses a credential-free GET.
+            guard let url = request.url else { throw URLError(.badURL) }
+            currentRequest = URLRequest(url: url, timeoutInterval: request.timeoutInterval)
+            if case let .catalogCover(resource) = purpose {
+                resource.applyPublicHeaders(to: &currentRequest)
+            }
+        }
         for redirectCount in 0...5 {
             guard let url = currentRequest.url, let host = url.host else {
                 throw AIEndpointPolicyError.missingHost
             }
-            try AIEndpointPolicy.validate(url)
+            try AIEndpointPolicy.validate(url, for: purpose)
             let addresses = try await hostResolver.resolve(host)
-            try AIEndpointPolicy.validateResolvedAddresses(addresses, for: host)
+            try AIEndpointPolicy.validateResolvedAddresses(addresses, for: host, purpose: purpose)
 
             guard !addresses.isEmpty,
-                  let port = UInt16(exactly: url.port ?? 443) else {
+                  let port = UInt16(exactly: url.port ?? 443), port > 0 else {
                 throw AIEndpointPolicyError.dnsResolutionFailed
             }
             var result: (Data, HTTPURLResponse)?
@@ -695,7 +706,7 @@ final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
                 throw URLError(.httpTooManyRedirects)
             }
             guard let redirectedURL = URL(string: location, relativeTo: url)?.absoluteURL,
-                  AIEndpointPolicy.allowsRedirect(from: url, to: redirectedURL) else {
+                  AIEndpointPolicy.allowsRedirect(from: url, to: redirectedURL, for: purpose) else {
                 throw AIEndpointPolicyError.privateOrReservedHost
             }
             currentRequest = Self.redirectedRequest(

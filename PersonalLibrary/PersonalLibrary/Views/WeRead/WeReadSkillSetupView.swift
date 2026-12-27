@@ -8,6 +8,7 @@ struct WeReadSkillSetupView: View {
     let onSuccess: () -> Void
 
     @State private var apiKey = ""
+    @State private var validationTask: Task<Void, Never>?
     @State private var isValidating = false
     @State private var errorMessage: String?
 
@@ -15,7 +16,7 @@ struct WeReadSkillSetupView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("wrk-xxxxxxxx", text: $apiKey)
+                    SecureField("wrk-xxxxxxxx", text: $apiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
@@ -27,7 +28,7 @@ struct WeReadSkillSetupView: View {
 
                 Section {
                     Button {
-                        Task { await validateAndSave() }
+                        validationTask = Task { await validateAndSave() }
                     } label: {
                         HStack {
                             Spacer()
@@ -52,6 +53,7 @@ struct WeReadSkillSetupView: View {
                     }
                 }
             }
+            .onDisappear { validationTask?.cancel() }
             .navigationTitle("配置 Skill API")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -67,20 +69,18 @@ struct WeReadSkillSetupView: View {
         errorMessage = nil
         defer { isValidating = false }
 
-        await skillService.setApiKey(apiKey)
-
         do {
-            let valid = try await skillService.validateApiKey()
+            let valid = try await skillService.connect(apiKey: apiKey)
             if valid {
                 onSuccess()
                 dismiss()
             } else {
                 errorMessage = "API Key 无效，请检查后重试"
-                await skillService.disconnect()
             }
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = "验证失败: \(error.localizedDescription)"
-            await skillService.disconnect()
         }
     }
 }

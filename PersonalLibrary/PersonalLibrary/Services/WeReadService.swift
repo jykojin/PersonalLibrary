@@ -33,7 +33,17 @@ struct WeReadShelfBook: Codable {
 
 /// 划线/高亮列表响应
 struct WeReadBookmarkListResponse: Codable {
-    let updated: [WeReadBookmark]?
+    let updated: [WeReadBookmark]
+    var hasMore: Int? = nil
+
+    var highlights: [WeReadBookmark] {
+        get throws {
+            let marks = updated.filter { $0.type != 0 }
+            guard (hasMore ?? 0) == 0,
+                  marks.allSatisfy({ $0.markText?.isEmpty == false }) else { throw WeReadError.noData }
+            return marks
+        }
+    }
 }
 
 /// 单条划线
@@ -42,6 +52,7 @@ struct WeReadBookmark: Codable {
     let markText: String?
     let chapterName: String?
     let createTime: Int?  // Unix 时间戳
+    var type: Int? = nil
 }
 
 /// 阅读进度
@@ -117,42 +128,103 @@ struct WeReadImportItem: Identifiable {
     }
 }
 
+extension WeReadImportItem {
+    /// A fallback match must uniquely identify an active, unbound copy of this medium.
+    func unboundLocalMatch(in context: ModelContext) throws -> Book? {
+        func eligible(_ book: Book) -> Bool {
+            !book.isArchived && book.wereadBookId == nil && book.bookType == bookType
+        }
+        if let isbn, !isbn.isEmpty {
+            let matches = try context.fetch(FetchDescriptor<Book>(predicate: #Predicate { $0.isbn == isbn }))
+                .filter(eligible)
+            if !matches.isEmpty { return matches.count == 1 ? matches[0] : nil }
+        }
+
+        let wantedTitle = title
+        let wantedAuthor = author
+        let candidates = try context.fetch(FetchDescriptor<Book>(
+            predicate: #Predicate { $0.title == wantedTitle && $0.author == wantedAuthor }
+        )).filter { book in
+            eligible(book) && (isbn?.isEmpty != false || book.isbn?.isEmpty != false || book.isbn == isbn)
+        }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+}
+
+/// Stable identity and original URL of a book inserted by the current import.
+struct WeReadCoverTarget: Sendable {
+    let id: PersistentIdentifier
+    let remoteID: String
+    let url: String
+    let title: String
+
+    init?(_ book: Book) {
+        guard let remoteID = book.wereadBookId, let url = book.coverImageURL, !url.isEmpty else { return nil }
+        id = book.persistentModelID
+        self.remoteID = remoteID
+        self.url = url
+        title = book.title
+    }
+
+    private func eligibleBook(in context: ModelContext) -> Book? {
+        let id = self.id
+        var descriptor = FetchDescriptor<Book>(predicate: #Predicate { $0.persistentModelID == id })
+        descriptor.fetchLimit = 1
+        guard let book = try? context.fetch(descriptor).first, !book.isArchived,
+              book.wereadBookId == remoteID, book.coverImageURL == url, book.coverImageData == nil else { return nil }
+        return book
+    }
+
+    func download(in container: ModelContainer, isCurrent: @Sendable () -> Bool,
+                  using downloader: @Sendable (String) async -> Data?) async {
+        guard !Task.isCancelled, isCurrent(), eligibleBook(in: ModelContext(container)) != nil,
+              let data = await downloader(url), !Task.isCancelled, isCurrent() else { return }
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        guard let book = eligibleBook(in: context) else { return }
+        book.coverImageData = data
+        try? context.save()
+    }
+}
+
 // MARK: - WeRead API Service
 
 /// 微信读书 API 服务（Web Cookie 模式）
 actor WeReadService: WeReadDataSource {
+    nonisolated var usesBookmarkPolling: Bool { true }
 
     private let baseURL = "https://weread.qq.com"
-    private var cookies: String = ""
+    private let session: WeReadCredentialSession
+    nonisolated var authorizationGeneration: UUID? { session.generation }
+    private let httpClient: any HTTPDataClient
+
+    init(httpClient: any HTTPDataClient = WeReadCredentialSession.httpClient,
+         session: WeReadCredentialSession = .web) {
+        self.httpClient = httpClient
+        self.session = session
+    }
+
 
     // MARK: - Cookie 管理（使用 Keychain 安全存储）
 
-    /// 设置登录后的 Cookie（保存到 Keychain）
-    /// 过滤 CRLF 等控制字符防止 HTTP header 注入
-    func setCookies(_ cookieString: String) {
-        let sanitized = cookieString.filter { !$0.isNewline && $0 != "\r" && $0 != "\0" }
-        self.cookies = sanitized
-        KeychainService.save(key: KeychainService.wereadCookieKey, string: sanitized)
+    /// 仅保存访问阅读接口所需的两个凭据。
+    func setCookies(_ cookieString: String) throws {
+        try session.replace(with: WeReadLoginPolicy.normalize(cookieString))
     }
 
     /// 获取当前 Cookie（优先内存，fallback Keychain）
     func getCookies() -> String {
-        if cookies.isEmpty {
-            cookies = KeychainService.loadString(key: KeychainService.wereadCookieKey) ?? ""
-        }
-        return cookies
+        session.read()
     }
 
     /// 检查是否已登录
     func isLoggedIn() -> Bool {
-        let currentCookies = getCookies()
-        return currentCookies.contains("wr_skey")
+        !getCookies().isEmpty
     }
 
     /// 清除登录状态
     func logout() {
-        cookies = ""
-        KeychainService.delete(key: KeychainService.wereadCookieKey)
+        session.disconnect()
     }
 
     // MARK: - WeReadDataSource Protocol
@@ -188,7 +260,7 @@ actor WeReadService: WeReadDataSource {
         let url = URL(string: "\(baseURL)/web/book/bookmarklist?bookId=\(safeId)")!
         let data = try await makeRequest(url: url)
         let response = try JSONDecoder().decode(WeReadBookmarkListResponse.self, from: data)
-        return response.updated ?? []
+        return try response.highlights
     }
 
     /// 获取阅读详情（开始阅读时间、完成时间等）
@@ -198,7 +270,7 @@ actor WeReadService: WeReadDataSource {
         let data = try await makeRequest(url: url)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let book = json["book"] as? [String: Any] else {
-            return WeReadReadDetail()
+            throw WeReadError.noData
         }
         return WeReadReadDetail(
             startReadingTime: book["startReadingTime"] as? Int,
@@ -210,18 +282,17 @@ actor WeReadService: WeReadDataSource {
     func renewCookie() async throws -> Bool {
         var request = URLRequest(url: URL(string: "\(baseURL)/web/login/renewal")!)
         request.httpMethod = "POST"
-        request.setValue(getCookies(), forHTTPHeaderField: "Cookie")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let body = ["rq": "%2Fweb%2Fshelf%2Fsync"]
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response, generation) = try await session.send(request, using: httpClient)
 
         if let httpResponse = response as? HTTPURLResponse,
            httpResponse.statusCode == 200 {
             // 关键：从响应头获取新 Cookie 并更新存储
-            updateCookiesFromResponse(httpResponse)
+            try updateCookiesFromResponse(httpResponse, generation: generation)
 
             // 检查响应体
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -234,34 +305,16 @@ actor WeReadService: WeReadDataSource {
     }
 
     /// 从 HTTP 响应头的 Set-Cookie 更新本地存储的 Cookie
-    private func updateCookiesFromResponse(_ response: HTTPURLResponse) {
+    private func updateCookiesFromResponse(_ response: HTTPURLResponse, generation: UUID) throws {
         guard let headerFields = response.allHeaderFields as? [String: String],
               let url = response.url else { return }
 
         let newCookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: url)
         guard !newCookies.isEmpty else { return }
 
-        // 解析当前已有的 cookie 为字典
-        var cookieDict: [String: String] = [:]
-        let currentCookies = getCookies()
-        for pair in currentCookies.split(separator: ";") {
-            let trimmed = pair.trimmingCharacters(in: .whitespaces)
-            if let eqIndex = trimmed.firstIndex(of: "=") {
-                let key = String(trimmed[trimmed.startIndex..<eqIndex])
-                let value = String(trimmed[trimmed.index(after: eqIndex)...])
-                cookieDict[key] = value
-            }
+        try session.update(for: generation) { current in
+            WeReadLoginPolicy.applying(newCookies, to: current)
         }
-
-        // 用响应中的新 cookie 覆盖旧值
-        for cookie in newCookies {
-            cookieDict[cookie.name] = cookie.value
-        }
-
-        // 重新组合为 cookie 字符串并保存
-        let updatedString = cookieDict.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-        self.cookies = updatedString
-        KeychainService.save(key: KeychainService.wereadCookieKey, string: updatedString)
     }
 
     // MARK: - 导入逻辑
@@ -309,6 +362,7 @@ actor WeReadService: WeReadDataSource {
                 }
             }
         } catch {
+            result.failedRequests.insert(.bookInfo)
             AppLogger.warning("enrichBook[\(bookId)] fetchBookInfo failed: \(error)", category: "WeRead")
         }
 
@@ -333,6 +387,7 @@ actor WeReadService: WeReadDataSource {
                     }
                 }
             } catch {
+                result.failedRequests.insert(.shelfProgress)
                 AppLogger.warning("enrichBook[\(bookId)] fetchShelf failed: \(error)", category: "WeRead")
             }
         }
@@ -348,6 +403,7 @@ actor WeReadService: WeReadDataSource {
                 result.finishedTime = Date(timeIntervalSince1970: TimeInterval(finishTime))
             }
         } catch {
+            result.failedRequests.insert(.readingDetail)
             AppLogger.warning("enrichBook[\(bookId)] readDetail failed: \(error)", category: "WeRead")
         }
 
@@ -356,241 +412,138 @@ actor WeReadService: WeReadDataSource {
 
     /// 获取所有可导入的书籍（合并书架和进度信息）
     func fetchAllBooks() async throws -> [WeReadImportItem] {
-        let shelfData = try await fetchShelf()
+        try await fetchShelfSnapshot().items
+    }
 
-        guard let books = shelfData.books else {
-            return []
+    func fetchShelfSnapshot() async throws -> WeReadShelfSnapshot {
+        let url = URL(string: "\(baseURL)/web/shelf/sync")!
+        let data = try await makeRequest(url: url)
+        guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw WeReadError.noData
         }
-
-        // 构建进度映射
-        var progressMap: [String: WeReadBookProgress] = [:]
-        if let progressList = shelfData.bookProgress {
-            for p in progressList {
-                progressMap[p.bookId] = p
-            }
-        }
-
-        // 转换为导入条目（跳过格式异常的 bookId）
-        var items: [WeReadImportItem] = []
-        for book in books {
-            guard (try? validateBookId(book.bookId)) != nil else { continue }
-            let progress = progressMap[book.bookId]
-            let ttsTime = progress?.ttsTime ?? 0
-            let readingTime = progress?.readingTime ?? 0
-            let progressPercent = progress?.progress ?? 0
-
-            // 判断书籍类型：type==2/3 为有声书，其余为电子书
-            // ttsTime > 0 不能作为有声书判据（普通电子书也可使用TTS朗读功能）
-            let bookType: BookType
-            if book.type == 2 || book.type == 3 {
-                bookType = .audiobook
-            } else {
-                bookType = .ebook
-            }
-
-            // 判断是否读完：progress == 100 或 finished == 1 且有 finishReadingTime
-            // 仅 finished==1 不可靠（书架 API 可能对所有书返回 1）
-            let isFinished = progressPercent >= 100
-                || (book.finished == 1 && (book.finishReadingTime != nil || progress?.finishedDate != nil))
-
-            // 加入书架时间
-            let addedTime: Date?
-            if let ts = book.readUpdateTime, ts > 0 {
-                addedTime = Date(timeIntervalSince1970: TimeInterval(ts))
-            } else {
-                addedTime = nil
-            }
-
-            // 读完时间：优先 book.finishReadingTime，其次 progress.finishedDate，最后 progress.updateTime（仅当已读完时）
-            let finishedTime: Date?
-            if isFinished {
-                if let ts = book.finishReadingTime, ts > 0 {
-                    finishedTime = Date(timeIntervalSince1970: TimeInterval(ts))
-                } else if let ts = progress?.finishedDate, ts > 0 {
-                    finishedTime = Date(timeIntervalSince1970: TimeInterval(ts))
-                } else if let ts = progress?.updateTime, ts > 0 {
-                    finishedTime = Date(timeIntervalSince1970: TimeInterval(ts))
-                } else {
-                    finishedTime = nil
-                }
-            } else {
-                finishedTime = nil
-            }
-
-            // type == 1 表示用户自己导入到微信读书的书，CB_ 前缀也是
-            let isUserImported = book.type == 1 || book.bookId.hasPrefix("CB_")
-
-            let item = WeReadImportItem(
-                id: book.bookId,
-                title: book.title ?? "未知书名",
-                author: book.author ?? "未知作者",
-                cover: book.cover,
-                publisher: book.publisher,
-                isbn: book.isbn,
-                intro: book.intro,
-                translator: book.translator,
-                category: book.category,
-                progress: progressPercent,
-                readingTime: readingTime,
-                ttsTime: ttsTime,
-                isFinished: isFinished,
-                bookType: bookType,
-                isUserImported: isUserImported,
-                addedTime: addedTime,
-                finishedTime: finishedTime,
-                price: book.price,
-                publishTime: book.publishTime
-            )
-            items.append(item)
-        }
-
-        return items
+        return try WeReadShelfSnapshot(response: response)
     }
 
     /// 将选中的微信读书书籍导入到本地数据库
-    /// 注意：ModelContext 必须在 MainActor 上操作，此方法内部通过 MainActor.run 确保安全
-    func importBooks(_ items: [WeReadImportItem], modelContext: ModelContext) async throws -> ImportSummary {
-        var imported = 0
+    @MainActor
+    func importBooks(
+        _ items: [WeReadImportItem],
+        modelContext callerContext: ModelContext,
+        isCurrent suppliedCheck: (@Sendable () -> Bool)? = nil,
+        connectionID: UUID? = nil,
+        coverDownloader: @escaping @Sendable (String) async -> Data? = { await BookService.downloadImage(from: $0) }
+    ) async throws -> ImportSummary {
+        let generation = authorizationGeneration
+        let sourceID = suppliedCheck == nil ? generation : connectionID
+        let isCurrent: @Sendable () -> Bool = suppliedCheck ?? { self.authorizationGeneration == generation }
+        guard isCurrent() else { throw WeReadError.authFailed }
+        let modelContext = ModelContext(callerContext.container)
+        modelContext.autosaveEnabled = false
+        var addedBooks: [Book] = []
         var skipped = 0
 
         // 获取或创建"微信读书"标签和书架（MainActor 操作）
-        let (wereadTag, wereadShelf) = try await MainActor.run {
-            let tag = try findOrCreateTag(name: "微信读书", modelContext: modelContext)
-            let shelf = try findOrCreateBookshelf(name: "微信读书", icon: "iphone", modelContext: modelContext)
-            return (tag, shelf)
-        }
+        let wereadTag = try findOrCreateTag(name: "微信读书", modelContext: modelContext)
+        let wereadShelf = try findOrCreateBookshelf(name: "微信读书", icon: "iphone", modelContext: modelContext)
 
         // 先插入所有书籍（不下载封面），速度优先
         for item in items where item.isSelected {
-            // 检查是否已存在（只匹配电子书/有声书，不与纸质书混淆）
-            let exists = try await MainActor.run {
-                let title = item.title
-                let author = item.author
-                var descriptor = FetchDescriptor<Book>(
-                    predicate: #Predicate { $0.title == title && $0.author == author }
-                )
-                let matches = try modelContext.fetch(descriptor)
-                // 只有已存在同类型（电子书/有声书）才算重复
-                return matches.contains(where: { $0.bookType == .ebook || $0.bookType == .audiobook })
+            let remoteID = item.id
+            let descriptor = FetchDescriptor<Book>(predicate: #Predicate { $0.wereadBookId == remoteID })
+            let matching = try modelContext.fetch(descriptor).filter {
+                $0.bookType == item.bookType && $0.wereadConnectionID == sourceID
             }
-
-            if exists {
+            if !matching.isEmpty {
+                skipped += 1
+                continue
+            }
+            if try item.unboundLocalMatch(in: modelContext) != nil {
                 skipped += 1
                 continue
             }
 
-            // 创建新书并插入（不等封面下载）
-            try await MainActor.run {
-                let book = Book(
-                    title: item.title,
-                    author: item.author,
-                    translator: item.translator,
-                    isbn: item.isbn,
-                    publisher: item.publisher,
-                    bookType: item.bookType,
-                    bookDescription: item.intro,
-                    coverImageURL: item.cover
-                )
-                book.wereadBookId = item.id
-                book.addSource = .wereadImported
-                book.isWereadUserImported = item.isUserImported
+            let book = Book(
+                title: item.title,
+                author: item.author,
+                translator: item.translator,
+                isbn: item.isbn,
+                publisher: item.publisher,
+                bookType: item.bookType,
+                bookDescription: item.intro,
+                coverImageURL: item.cover
+            )
+            book.wereadBookId = item.id
+            book.wereadConnectionID = sourceID
+            book.addSource = .wereadImported
+            book.isWereadUserImported = item.isUserImported
 
-                // 价格
-                if let price = item.price, price > 0, price.isFinite {
-                    book.price = "¥\(String(format: "%.2f", price))"
-                }
-                // 出版日期
-                if let pt = item.publishTime, !pt.isEmpty {
-                    book.publishDate = WeReadSyncService.parsePublishDate(pt)
-                }
-                // 阅读时长
-                let totalSeconds = item.readingTime + item.ttsTime
-                if totalSeconds > 0 {
-                    book.wereadReadingHours = Double(totalSeconds) / 3600.0
-                }
-                // 阅读进度
-                if item.progress > 0 {
-                    book.wereadProgress = item.progress
-                }
-
-                // 加入时间：优先微信读书的加入书架时间
-                if let addedTime = item.addedTime {
-                    book.addedDate = addedTime
-                }
-
-                // 阅读状态：已读完→已读，有阅读时间/进度→正在读，其余→闲置
-                if item.isFinished {
-                    book.status = .finished
-                    book.finishedDate = item.finishedTime ?? Date()
-                } else if item.progress > 0 || item.readingTime > 0 || item.ttsTime > 0 {
-                    book.status = .reading
-                } else {
-                    book.status = .idle
-                }
-                book.statusChangedDate = Date()
-
-                // 书架
-                book.bookshelf = wereadShelf
-
-                // 标签
-                var bookTags: [Tag] = [wereadTag]
-                if let category = item.category, !category.isEmpty {
-                    let categoryTag = try findOrCreateTag(name: category, modelContext: modelContext)
-                    bookTags.append(categoryTag)
-                }
-                book.tags = bookTags
-
-                modelContext.insert(book)
+            // 价格
+            if let price = item.price, price > 0, price.isFinite {
+                book.price = "¥\(String(format: "%.2f", price))"
+            }
+            // 出版日期
+            if let pt = item.publishTime, !pt.isEmpty {
+                book.publishDate = WeReadSyncService.parsePublishDate(pt)
+            }
+            // 阅读时长
+            let totalSeconds = item.readingTime + item.ttsTime
+            if totalSeconds > 0 {
+                book.wereadReadingHours = Double(totalSeconds) / 3600.0
+            }
+            // 阅读进度
+            if item.progress > 0 {
+                book.wereadProgress = item.progress
             }
 
-            imported += 1
+            // 加入时间：优先微信读书的加入书架时间
+            if let addedTime = item.addedTime {
+                book.addedDate = addedTime
+            }
+
+            // 阅读状态：已读完→已读，有阅读时间/进度→正在读，其余→闲置
+            if item.isFinished {
+                book.status = .finished
+                book.finishedDate = item.finishedTime ?? Date()
+            } else if item.progress > 0 || item.readingTime > 0 || item.ttsTime > 0 {
+                book.status = .reading
+            } else {
+                book.status = .idle
+            }
+            book.statusChangedDate = Date()
+
+            // 书架
+            book.bookshelf = wereadShelf
+
+            // 标签
+            var bookTags: [Tag] = [wereadTag]
+            if let category = item.category, !category.isEmpty {
+                let categoryTag = try findOrCreateTag(name: category, modelContext: modelContext)
+                bookTags.append(categoryTag)
+            }
+            book.tags = bookTags
+
+            modelContext.insert(book)
+            addedBooks.append(book)
         }
 
         // 记录导入历史
         let totalSelected = items.filter { $0.isSelected }.count
-        try await MainActor.run {
-            let record = ImportRecord(
-                source: "微信读书导入",
-                totalCount: totalSelected,
-                successCount: imported,
-                skippedCount: skipped
-            )
-            modelContext.insert(record)
-            try modelContext.save()
-        }
+        let record = ImportRecord(source: "微信读书导入", totalCount: totalSelected,
+                                  successCount: addedBooks.count, skippedCount: skipped)
+        modelContext.insert(record)
+        guard isCurrent() else { throw WeReadError.authFailed }
+        try modelContext.save()
 
-        // 后台下载封面（不阻塞导入结果返回）
-        let booksToFetchCovers = items.filter { $0.isSelected && $0.cover != nil }
+        let targets = addedBooks.compactMap(WeReadCoverTarget.init)
         let container = modelContext.container
-        AppLogger.warning("[IMPORT-COVER] 开始后台封面下载，共 \(booksToFetchCovers.count) 本", category: "WeReadSync")
-        Task { @MainActor in
-            // 一次创建，整个循环复用——避免每次迭代 new ModelContext 导致 KVO/NotificationCenter 累积
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-            for (idx, item) in booksToFetchCovers.enumerated() {
-                guard let coverURL = item.cover else { continue }
-                let coverData = await downloadImage(from: coverURL)
-                if let coverData {
-                    let title = item.title
-                    let author = item.author
-                    var descriptor = FetchDescriptor<Book>(
-                        predicate: #Predicate { $0.title == title && $0.author == author }
-                    )
-                    descriptor.fetchLimit = 1
-                    if let book = try? bgContext.fetch(descriptor).first {
-                        book.coverImageData = coverData
-                        do {
-                            try bgContext.save()
-                        } catch {
-                            AppLogger.warning("[IMPORT-COVER] save 失败 #\(idx) \(title): \(error)", category: "WeReadSync")
-                        }
-                    }
-                }
+        let coverTask = Task.detached {
+            for target in targets {
+                guard !Task.isCancelled, isCurrent() else { break }
+                await target.download(in: container, isCurrent: isCurrent, using: coverDownloader)
             }
-            AppLogger.warning("[IMPORT-COVER] 封面下载全部完成", category: "WeReadSync")
         }
 
-        return ImportSummary(imported: imported, skipped: skipped)
+        return ImportSummary(imported: addedBooks.count, skipped: skipped, coverTask: coverTask)
     }
 
     /// 查找或创建书架（委托给 BookService）
@@ -601,6 +554,7 @@ actor WeReadService: WeReadDataSource {
     struct ImportSummary {
         let imported: Int
         let skipped: Int
+        var coverTask: Task<Void, Never>?
     }
 
     // MARK: - Private Helpers
@@ -608,9 +562,7 @@ actor WeReadService: WeReadDataSource {
     /// 验证 bookId 格式（防止路径注入）
     private func validateBookId(_ bookId: String) throws -> String {
         // WeRead bookId 格式：字母数字、下划线、连字符（通常为纯数字或 hex）
-        guard !bookId.isEmpty,
-              bookId.count <= 64,
-              bookId.range(of: "^[a-zA-Z0-9_\\-]+$", options: .regularExpression) != nil else {
+        guard WeReadShelfSnapshot.isValidID(bookId) else {
             throw WeReadError.apiError(code: -1, message: "无效的书籍ID")
         }
         return bookId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? bookId
@@ -623,18 +575,17 @@ actor WeReadService: WeReadDataSource {
     private func makeRequest(url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15  // 15秒超时，避免长时间等待
-        request.setValue(getCookies(), forHTTPHeaderField: "Cookie")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://weread.qq.com", forHTTPHeaderField: "Referer")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response, generation) = try await session.send(request, using: httpClient)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw WeReadError.networkError
         }
 
         // 从响应头更新 Cookie（服务器可能在任意请求中轮换）
-        updateCookiesFromResponse(httpResponse)
+        try updateCookiesFromResponse(httpResponse, generation: generation)
 
         // 检查 API 错误码
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -656,9 +607,6 @@ actor WeReadService: WeReadDataSource {
         return data
     }
 
-    private func downloadImage(from urlString: String) async -> Data? {
-        await BookService.downloadImage(from: urlString)
-    }
 
     /// 查找或创建标签（委托给 BookService）
     nonisolated private func findOrCreateTag(name: String, modelContext: ModelContext) throws -> Tag {
@@ -670,6 +618,12 @@ actor WeReadService: WeReadDataSource {
 
 /// 微信读书图书信息补全结果（统一数据结构）
 struct WeReadEnrichResult {
+    enum Request: Hashable {
+        case bookInfo, shelfProgress, readingDetail
+    }
+
+    var failedRequests: Set<Request> = []
+    var isComplete: Bool { failedRequests.isEmpty }
     var title: String?
     var author: String?
     var cover: String?
@@ -757,6 +711,7 @@ struct WeReadEnrichResult {
 enum WeReadError: Error, LocalizedError {
     case networkError
     case cookieExpired
+    case credentialStorageFailed
     case authFailed
     case httpError(statusCode: Int)
     case apiError(code: Int, message: String)
@@ -765,6 +720,7 @@ enum WeReadError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .networkError: return "网络连接失败"
+        case .credentialStorageFailed: return "无法将登录凭据保存到钥匙串，请解锁设备后重试。"
         case .cookieExpired: return "登录已过期，请重新扫码登录"
         case .authFailed: return "认证失败，请重新登录"
         case .httpError(let code): return "HTTP 错误 (\(code))"

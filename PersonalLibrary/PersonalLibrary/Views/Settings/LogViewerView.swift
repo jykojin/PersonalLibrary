@@ -5,6 +5,7 @@ struct LogViewerView: View {
     @State private var logFiles: [LogFileInfo] = []
     @State private var totalSize: String = ""
     @State private var shareItem: LogShareItem?
+    @State private var exportedURL: URL?
     @State private var showingClearConfirm = false
     @State private var previewItem: LogPreviewItem?
     @State private var logMode: AppLogger.Mode = AppLogger.currentMode
@@ -99,7 +100,10 @@ struct LogViewerView: View {
         }
         .navigationTitle("应用日志")
         .onAppear { refreshFileList() }
-        .sheet(item: $shareItem) { item in
+        .sheet(item: $shareItem, onDismiss: {
+            if let exportedURL { try? FileManager.default.removeItem(at: exportedURL) }
+            exportedURL = nil
+        }) { item in
             ShareSheet(items: [item.url])
         }
         .sheet(item: $previewItem) { item in
@@ -151,28 +155,20 @@ struct LogViewerView: View {
         let tail = lines.suffix(200)
         let joined = tail.joined(separator: "\n")
 
-        if joined.isEmpty {
-            // 回退：直接读文件
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            let logFile = docs.appendingPathComponent("logs/app.log")
-            if let data = try? Data(contentsOf: logFile) {
-                let fallback = String(data: data, encoding: .utf8) ?? "无法解码"
-                let fallbackLines = fallback.components(separatedBy: "\n")
-                previewItem = LogPreviewItem(content: fallbackLines.suffix(200).joined(separator: "\n"))
-            } else {
-                previewItem = LogPreviewItem(content: "文件读取失败: \(logFile.path)")
-            }
-        } else {
-            previewItem = LogPreviewItem(content: joined)
-        }
+        previewItem = LogPreviewItem(content: joined.isEmpty ? "暂无日志" : joined)
     }
 
     private func exportLogs() {
         let content = FileLogger.shared.mergedContent()
         let fileName = "PersonalLibrary_logs_\(exportDateString()).txt"
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-        try? content.write(to: tempURL, atomically: true, encoding: .utf8)
-        shareItem = LogShareItem(url: tempURL)
+        do {
+            try Data(content.utf8).write(to: tempURL, options: [.atomic, .completeFileProtection])
+            exportedURL = tempURL
+            shareItem = LogShareItem(url: tempURL)
+        } catch {
+            previewItem = LogPreviewItem(content: "无法创建日志导出文件，请重试。")
+        }
     }
 
     private func formatSize(_ bytes: UInt64) -> String {

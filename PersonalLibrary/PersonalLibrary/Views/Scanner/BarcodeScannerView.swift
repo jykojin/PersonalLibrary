@@ -3,8 +3,8 @@ import AVFoundation
 
 /// 条形码扫描视图 — 使用摄像头扫描 ISBN 条形码
 struct BarcodeScannerView: UIViewControllerRepresentable {
-    @Binding var scannedISBN: String?
     @Binding var isPresented: Bool
+    let onScan: (String) -> Void
 
     func makeUIViewController(context: Context) -> ScannerViewController {
         let controller = ScannerViewController()
@@ -26,7 +26,7 @@ struct BarcodeScannerView: UIViewControllerRepresentable {
         }
 
         func didFindBarcode(_ code: String) {
-            parent.scannedISBN = code
+            parent.onScan(code)
             parent.isPresented = false
         }
 

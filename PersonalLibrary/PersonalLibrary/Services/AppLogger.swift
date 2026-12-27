@@ -5,6 +5,30 @@ import Foundation
 /// - DEBUG 构建额外输出到控制台
 enum AppLogger {
 
+    /// 日志只保留代码里的固定文字。书名、账号、服务端错误等插值默认隐藏。
+    struct Message: ExpressibleByStringInterpolation {
+        private(set) var sanitized: String
+
+        struct StringInterpolation: StringInterpolationProtocol {
+            var sanitized = ""
+            init(literalCapacity: Int, interpolationCount: Int) {
+                sanitized.reserveCapacity(literalCapacity)
+            }
+            mutating func appendLiteral(_ literal: String) { sanitized += literal }
+            mutating func appendInterpolation<T>(_ privateValue: @autoclosure () -> T) { sanitized += "‹已隐藏›" }
+            mutating func appendInterpolation(count value: Int) { sanitized += String(value) }
+        }
+
+        init(stringLiteral value: String) { sanitized = value }
+        init(stringInterpolation: StringInterpolation) { sanitized = stringInterpolation.sanitized }
+
+        static func + (lhs: Self, rhs: Self) -> Self {
+            var joined = lhs
+            joined.sanitized += rhs.sanitized
+            return joined
+        }
+    }
+
     // MARK: - Log Levels
 
     enum Level: Int, Comparable, Sendable {
@@ -56,12 +80,15 @@ enum AppLogger {
 
     /// 当前日志模式
     static var currentMode: Mode {
-        get {
-            Mode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .normal
-        }
+        get { mode(in: .standard) }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: modeKey)
         }
+    }
+
+    static func mode(in defaults: UserDefaults) -> Mode {
+        guard let raw = defaults.object(forKey: modeKey) as? Int else { return .normal }
+        return Mode(rawValue: raw) ?? .normal
     }
 
     // MARK: - Public API
@@ -87,45 +114,36 @@ enum AppLogger {
         mode == .verbose
     }
 
-    static func log(_ message: String, level: Level = .info, category: String = "General") {
+    static func log(_ message: Message, level: Level = .info, category: StaticString = "General") {
         let mode = currentMode
         guard shouldLog(level: level, mode: mode) else { return }
 
-        let formatted = "[\(category)] \(message)"
-
-        #if DEBUG
-        print("[\(level.prefix)] \(formatted)")
-        #endif
-        FileLogger.shared.log("[\(level.prefix)] \(formatted)")
+        FileLogger.shared.log(message, level: level, category: category)
     }
 
     // MARK: - Convenience
 
-    static func debug(_ message: String, category: String = "General") {
+    static func debug(_ message: Message, category: StaticString = "General") {
         log(message, level: .debug, category: category)
     }
 
-    static func info(_ message: String, category: String = "General") {
+    static func info(_ message: Message, category: StaticString = "General") {
         log(message, level: .info, category: category)
     }
 
-    static func warning(_ message: String, category: String = "General") {
+    static func warning(_ message: Message, category: StaticString = "General") {
         log(message, level: .warning, category: category)
     }
 
-    static func error(_ message: String, category: String = "General") {
+    static func error(_ message: Message, category: StaticString = "General") {
         log(message, level: .error, category: category)
     }
 
     // MARK: - Performance logging
 
     /// 性能日志 — 仅在 verbose 模式下记录
-    static func perf(_ message: String, category: String = "Perf") {
+    static func perf(_ message: Message, category: StaticString = "Perf") {
         guard shouldLogPerf(mode: currentMode) else { return }
-        let formatted = "[PERF][\(category)] \(message)"
-        #if DEBUG
-        print(formatted)
-        #endif
-        FileLogger.shared.log(formatted)
+        FileLogger.shared.log(message, level: nil, category: category)
     }
 }

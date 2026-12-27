@@ -41,3 +41,7 @@ __pycache__/
 
 # 代码结构分析工具的输出（本地产物，数 MB 的 graph.json / graph.html）
 graphify-out/
+
+# 个人书单及简介，仅供本机手动导入
+/本机私藏/
+/PersonalLibrary/PersonalLibrary/Resources/BookIntroductionSeed.json

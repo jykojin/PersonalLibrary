@@ -8,9 +8,11 @@ struct WeReadImportView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingLogin = false
-    @State private var isLoggedIn = false
-    @State private var isLoading = false
+    @State private var needsWebLogin = false
+    @State private var shelfError: String?
+    @State private var isLoading = true
     @State private var items: [WeReadImportItem] = []
+    @State private var loadedSession: WeReadImportSession?
     @State private var errorMessage: String?
     @State private var showingError = false
     @State private var isImporting = false
@@ -21,7 +23,9 @@ struct WeReadImportView: View {
     private let webService = WeReadService()
     private let skillService = WeReadSkillProvider()
     private var isSkillMode: Bool { WeReadConnectionMode.current == .skill }
-    private var activeProvider: any WeReadDataSource { isSkillMode ? skillService : webService }
+    private var importSession: WeReadImportSession {
+        WeReadImportSession(provider: isSkillMode ? skillService : webService, service: webService)
+    }
 
     enum BookTypeFilter: String, CaseIterable {
         case all = "全部"
@@ -52,20 +56,22 @@ struct WeReadImportView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if !isLoggedIn && !isSkillMode {
-                    loginPromptView
-                } else if isLoading {
+                if isLoading {
                     loadingView
-                } else if items.isEmpty && !isLoading {
+                } else if needsWebLogin {
+                    loginPromptView
+                } else if let shelfError {
+                    ContentUnavailableView {
+                        Label("书架未能载入", systemImage: "exclamationmark.circle")
+                    } description: {
+                        Text(shelfError)
+                    } actions: {
+                        Button("重试") { Task { await loadBooks() } }
+                    }
+                } else if items.isEmpty {
                     emptyView
                 } else {
                     bookListView
-                }
-            }
-            .task {
-                if isSkillMode {
-                    isLoggedIn = true
-                    await loadBooks()
                 }
             }
             .navigationTitle("微信读书导入")
@@ -86,9 +92,13 @@ struct WeReadImportView: View {
             .sheet(isPresented: $showingLogin) {
                 WeReadLoginView { cookies in
                     Task {
-                        await webService.setCookies(cookies)
-                        isLoggedIn = true
-                        await loadBooks()
+                        do {
+                            try await webService.setCookies(cookies)
+                            await loadBooks()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                            showingError = true
+                        }
                     }
                 }
             }
@@ -97,21 +107,16 @@ struct WeReadImportView: View {
             } message: {
                 if let result = importResult {
                     Text("成功导入 \(result.imported) 本书" +
-                         (result.skipped > 0 ? "\n跳过 \(result.skipped) 本（已存在）" : "") +
-                         "\n详细信息将在后台自动同步")
+                         (result.skipped > 0 ? "\n跳过 \(result.skipped) 本（已存在）" : ""))
                 }
             }
             .alert("错误", isPresented: $showingError) {
                 Button("好的") {}
-                if errorMessage?.contains("过期") == true || errorMessage?.contains("登录") == true {
-                    Button("重新登录") {
-                        showingLogin = true
-                    }
-                }
             } message: {
                 Text(errorMessage ?? "未知错误")
             }
         }
+        .task { await loadBooks() }
     }
 
     // MARK: - 子视图
@@ -224,9 +229,9 @@ struct WeReadImportView: View {
             // 书籍列表
             List {
                 ForEach(filteredItems) { item in
-                    WeReadBookRow(item: item) {
+                    WeReadBookRow(item: item, onToggle: {
                         toggleSelection(id: item.id)
-                    }
+                    })
                 }
             }
             .listStyle(.plain)
@@ -239,11 +244,21 @@ struct WeReadImportView: View {
         isLoading = true
         defer { isLoading = false }
 
-        do {
-            items = try await activeProvider.fetchAllBooks()
-        } catch {
-            errorMessage = error.localizedDescription
-            showingError = true
+        shelfError = nil
+        needsWebLogin = false
+        items = []
+        loadedSession = nil
+        let session = importSession
+        let result = await session.openShelf(mode: WeReadConnectionMode.current)
+        guard !Task.isCancelled else { return }
+        switch result {
+        case .needsLogin:
+            needsWebLogin = true
+        case .loaded(let books):
+            items = books
+            loadedSession = session
+        case .failed(let message):
+            shelfError = message
         }
     }
 
@@ -252,23 +267,13 @@ struct WeReadImportView: View {
         defer { isImporting = false }
 
         do {
-            let result = try await webService.importBooks(items, modelContext: modelContext)
-            importResult = result
-            showingResult = true
-
-            // 导入成功后，自动开启同步并触发后台 enrichment
-            if result.imported > 0 {
-                WeReadSyncService.autoSyncEnabled = true
-                let container = modelContext.container
-                let provider = activeProvider
-                AppLogger.warning("[IMPORT] 导入完成，准备触发后台 sync enrichment", category: "WeReadSync")
-                Task.detached {
-                    AppLogger.warning("[IMPORT] Task.detached 开始，即将调用 sync", category: "WeReadSync")
-                    let syncService = WeReadSyncService(provider: provider)
-                    let syncResult = await syncService.sync(container: container)
-                    AppLogger.warning("[IMPORT] Task.detached sync 结束: error=\(syncResult.error ?? "nil")", category: "WeReadSync")
-                }
+            guard let loadedSession, loadedSession.generation == importSession.generation else {
+                throw WeReadError.authFailed
             }
+            importResult = try await loadedSession.importBooks(items, in: modelContext)
+            showingResult = true
+        } catch WeReadError.authFailed {
+            await loadBooks()
         } catch {
             errorMessage = "导入失败: \(error.localizedDescription)"
             showingError = true
@@ -288,11 +293,66 @@ struct WeReadImportView: View {
     }
 }
 
+struct WeReadImportSession {
+    private let provider: any WeReadDataSource
+    private let service: WeReadService
+    let generation: UUID?
+
+    init(provider: any WeReadDataSource, service: WeReadService) {
+        self.provider = provider
+        self.service = service
+        generation = provider.authorizationGeneration
+    }
+
+    enum Shelf {
+        case needsLogin
+        case loaded([WeReadImportItem])
+        case failed(String)
+    }
+
+    func openShelf(mode: WeReadConnectionMode) async -> Shelf {
+        guard await provider.isConnected() else {
+            return mode == .web ? .needsLogin : .failed("请先在微信读书同步设置中配置 Skill API Key。")
+        }
+        do {
+            return .loaded(try await loadBooks())
+        } catch let error as WeReadError {
+            guard provider.authorizationGeneration == generation else {
+                return .failed("微信读书连接已更改，请重新载入书架。")
+            }
+            if mode == .web {
+                switch error {
+                case .cookieExpired, .authFailed, .httpError(401), .httpError(403):
+                    return .needsLogin
+                default:
+                    break
+                }
+            }
+            return .failed(error.localizedDescription)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    func loadBooks() async throws -> [WeReadImportItem] {
+        let items = try await provider.fetchAllBooks()
+        guard provider.authorizationGeneration == generation else { throw WeReadError.authFailed }
+        return items
+    }
+
+    @MainActor
+    func importBooks(_ items: [WeReadImportItem], in context: ModelContext) async throws -> WeReadService.ImportSummary {
+        try await service.importBooks(items, modelContext: context, isCurrent: { provider.authorizationGeneration == generation }, connectionID: generation)
+    }
+}
+
 // MARK: - Book Row
 
 struct WeReadBookRow: View {
     let item: WeReadImportItem
+    var downloadCover: @MainActor (String) async -> Data? = { await BookService.downloadImage(from: $0) }
     let onToggle: () -> Void
+    @State private var preview: (url: String, image: UIImage)?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -305,27 +365,23 @@ struct WeReadBookRow: View {
             .buttonStyle(.plain)
 
             // 封面
-            if let coverURL = item.cover, let url = URL(string: coverURL) {
-                AsyncImage(url: url) { image in
-                    image.resizable().aspectRatio(contentMode: .fit)
-                } placeholder: {
+            Group {
+                if let preview, preview.url == item.cover {
+                    Image(uiImage: preview.image).resizable().aspectRatio(contentMode: .fit)
+                } else {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Color(.systemGray5))
-                        .overlay {
-                            Image(systemName: bookTypeIcon)
-                                .foregroundStyle(.gray)
-                        }
+                        .overlay { Image(systemName: bookTypeIcon).foregroundStyle(.gray) }
                 }
-                .frame(width: 44, height: 60)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-            } else {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color(.systemGray5))
-                    .frame(width: 44, height: 60)
-                    .overlay {
-                        Image(systemName: bookTypeIcon)
-                            .foregroundStyle(.gray)
-                    }
+            }
+            .frame(width: 44, height: 60)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .task(id: item.cover) {
+                preview = nil
+                guard let url = item.cover, !Task.isCancelled,
+                      let data = await downloadCover(url), !Task.isCancelled,
+                      let image = UIImage(data: data) else { return }
+                preview = (url, image)
             }
 
             // 信息

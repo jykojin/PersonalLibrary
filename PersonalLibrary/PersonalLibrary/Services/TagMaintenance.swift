@@ -9,8 +9,8 @@ enum TagMaintenance {
     /// 把重复标签上的书籍重新指向 canonical（去重避免同一本书重复引用），删除多余标签。
     /// - Returns: 被删除（合并掉）的标签数量。
     @discardableResult
-    static func mergeDuplicateTags(in context: ModelContext) -> Int {
-        guard let allTags = try? context.fetch(FetchDescriptor<Tag>()) else { return 0 }
+    static func mergeDuplicateTags(in context: ModelContext, saveChanges: Bool = true) throws -> Int {
+        let allTags = try context.fetch(FetchDescriptor<Tag>())
 
         // 按 trim 后名字分组
         var groups: [String: [Tag]] = [:]
@@ -50,8 +50,8 @@ enum TagMaintenance {
             }
         }
 
-        if changed {
-            try? context.save()
+        if changed && saveChanges {
+            try context.save()
         }
         return removed
     }

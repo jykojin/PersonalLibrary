@@ -124,10 +124,35 @@ struct AIConfig: Equatable, Sendable {
         Self.destinationID(platform: platform, endpoint: endpoint)
     }
 
-    // Native search references are supported only at the known, same-region official endpoint.
+    private var isQwen4Max: Bool {
+        model == "qwen4-max" || model == "qwen4-max-preview"
+    }
+
     var supportsBailianSearchReferences: Bool {
-        platform == .bailian && endpoint == AIPlatformPreset.bailian.defaultEndpoint
-            && searchStrategy == .enableSearch
+        bailianSearchReferencesURL != nil
+    }
+
+    var usesBailianMultimodalSearchReferences: Bool {
+        isQwen4Max && supportsBailianSearchReferences
+    }
+
+    var bailianSearchReferencesURL: URL? {
+        guard platform == .bailian, searchStrategy == .enableSearch,
+              var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return nil }
+        if endpoint != AIPlatformPreset.bailian.defaultEndpoint {
+            // Only the documented Beijing origins support this native route in the app.
+            guard isQwen4Max, components.scheme == "https",
+                  components.port == nil || components.port == 443,
+                  components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
+                  ["/compatible-mode/v1", "/compatible-mode/v1/"].contains(components.percentEncodedPath),
+                  let host = components.host?.lowercased() else { return nil }
+            let workspaceHost = #"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cn-beijing\.maas\.aliyuncs\.com$"#
+            guard host == AIPlatformPreset.bailian.defaultEndpoint.host
+                    || host.range(of: workspaceHost, options: .regularExpression) != nil else { return nil }
+        }
+        let service = isQwen4Max ? "multimodal-generation" : "text-generation"
+        components.path = "/api/v1/services/aigc/\(service)/generation"
+        return components.url
     }
 
     mutating func replaceAPIKey(_ value: String) {

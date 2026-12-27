@@ -4,6 +4,30 @@ import Testing
 
 @Suite("Enrichment Coordinator Tests")
 struct EnrichmentCoordinatorTests {
+    @Test("表单补全仅在普通模式缺作者简介时查询本地书库", arguments: [
+        (EnrichmentMode.aiOnly, nil as String?, false),
+        (.aiIntroductionOnly, nil, false),
+        (.full, "已有作者简介", false),
+        (.full, nil, true),
+        (.full, "部分简介，展开全部", true)
+    ])
+    func queriesLocalLibraryOnlyForMissingAuthorDescription(
+        mode: EnrichmentMode, existing: String?, needsLookup: Bool
+    ) async {
+        let recorder = CoordinatorRecorder()
+        let coordinator = EnrichmentCoordinator(
+            metadataLookup: SequentialBookMetadataLookup(sources: []), aiEnricher: nil
+        )
+        let draft = BookDraft(title: "示例图书", author: "示例作者", authorDescription: existing)
+        let outcome = await coordinator.enrich(draft, mode: mode) { author in
+            await recorder.record(author)
+            return "本地完整简介"
+        }
+
+        #expect(await recorder.values == (needsLookup ? [draft.author] : []))
+        #expect(outcome.draft.authorDescription == (needsLookup ? "本地完整简介" : existing))
+    }
+
     @Test("full 模式按本地作者简介、普通来源、AI 的顺序完成单本补全")
     func fullModeUsesUnifiedSequence() async {
         let recorder = CoordinatorRecorder()
@@ -44,6 +68,48 @@ struct EnrichmentCoordinatorTests {
         let targets = await ai.lastTargets
         #expect(targets?.contains(.aiIntroduction) == true)
         #expect(targets?.contains(.publisher) == false)
+    }
+
+    @Test("仅补书目只查询缺失资料，继续生成简介时不会再查书目")
+    func manualScopesMakeIndependentAIRequests() async {
+        let recorder = CoordinatorRecorder()
+        let ai = CapturingAIEnricher(recorder: recorder)
+        let coordinator = EnrichmentCoordinator(metadataLookup: StubBookMetadataLookup(recorder: recorder), aiEnricher: ai)
+        let draft = BookDraft(title: "问道", author: "林泰", isbn: "9787516125250")
+
+        let facts = await coordinator.enrich(draft, mode: .aiBibliographyOnly, localAuthorDescription: nil)
+        #expect(await ai.lastTargets == draft.missingFields.subtracting([.aiIntroduction]))
+        #expect(facts.draft.publisher != nil)
+        #expect(facts.draft.aiIntroduction == nil)
+
+        let introduction = await coordinator.enrich(facts.draft, mode: .aiIntroductionOnly, localAuthorDescription: nil)
+        #expect(await ai.lastTargets == [.aiIntroduction])
+        #expect(introduction.changedFields == [.aiIntroduction])
+        #expect(await recorder.values == ["ai", "ai"])
+    }
+
+    @Test("选择的资料已经齐全时说明原因，跳过所有请求", arguments: [
+        (EnrichmentMode.aiBibliographyOnly, "书目资料已齐全，无需查询"),
+        (.aiIntroductionOnly, "已有 AI 简介，无需生成")
+    ])
+    func completeManualScopeSkipsRequests(mode: EnrichmentMode, notice: String) async {
+        let recorder = CoordinatorRecorder()
+        let coordinator = EnrichmentCoordinator(
+            metadataLookup: StubBookMetadataLookup(recorder: recorder),
+            aiEnricher: CapturingAIEnricher(recorder: recorder)
+        )
+        let draft = mode == .aiBibliographyOnly
+            ? BookDraft(title: "问道", author: "林泰", translator: "译者", publisher: "出版社",
+                        publishDate: Date(), totalPages: 250, price: "50 元",
+                        bookDescription: "图书简介", authorDescription: "作者简介")
+            : BookDraft(title: "问道", author: "林泰", aiIntroduction: "已有简介")
+        let outcome = await coordinator.enrich(draft, mode: mode, localAuthorDescription: nil)
+        let form = EnrichmentFormResult(outcome: outcome, applied: outcome, mode: mode)
+
+        #expect(await recorder.values.isEmpty)
+        #expect(outcome.aiStatus == .notAttempted)
+        #expect(outcome.draft == draft)
+        #expect(form.headline == notice)
     }
 
     @Test("aiIntroductionOnly 只请求 AI简介")
@@ -141,7 +207,7 @@ struct EnrichmentCoordinatorTests {
         summary.record(outcome)
         #expect(summary.noDataCount == 1)
         #expect(summary.validationRejectedCount == 0)
-        #expect(summary.successCount == 0)
+        #expect(summary.savedBookCount == 0)
     }
 }
 

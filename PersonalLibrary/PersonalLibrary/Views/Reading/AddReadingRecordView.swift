@@ -11,6 +11,8 @@ struct AddReadingRecordView: View {
     @State private var durationMinutes: String = ""
     @State private var note: String = ""
     @State private var date = Date()
+    @State private var saveError: String?
+    @State private var didSave = false
 
     var body: some View {
         NavigationStack {
@@ -41,52 +43,38 @@ struct AddReadingRecordView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { saveRecord() }
-                        .disabled(!isValid)
+                        .disabled(entry?.isValid(totalPages: book.totalPages) != true || didSave)
                 }
             }
+            .alert("阅读记录保存失败", isPresented: Binding(
+                get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
+            }
             .onAppear {
-                startPage = "\(book.currentPage)"
+                if startPage.isEmpty { startPage = "\(book.currentPage)" }
             }
         }
     }
 
-    private var isValid: Bool {
-        guard let start = Int(startPage),
-              let end = Int(endPage),
-              end > start,
-              end <= book.totalPages else {
-            return false
-        }
-        return true
+    private var entry: ReadingRecordEntry? {
+        guard let start = Int(startPage), let end = Int(endPage),
+              let minutes = durationMinutes.isEmpty ? 0 : Int(durationMinutes) else { return nil }
+        return ReadingRecordEntry(date: date, startPage: start, endPage: end,
+                                  durationMinutes: minutes, note: note.isEmpty ? nil : note)
     }
 
     private func saveRecord() {
-        guard let start = Int(startPage),
-              let end = Int(endPage) else { return }
-
-        let record = ReadingRecord(
-            book: book,
-            date: date,
-            startPage: start,
-            endPage: end,
-            durationMinutes: Int(durationMinutes) ?? 0,
-            note: note.isEmpty ? nil : note
-        )
-        modelContext.insert(record)
-
-        // 更新书籍当前页码
-        book.currentPage = end
-
-        // 如果读完了，自动标记为已读
-        if end >= book.totalPages {
-            book.status = .finished
-            book.statusChangedDate = Date()
-            book.finishedDate = Date()
-        } else if book.status == .idle || book.status == .wishlist {
-            book.status = .reading
-            book.statusChangedDate = Date()
+        guard !didSave, let entry else { return }
+        do {
+            try entry.save(for: book, in: modelContext)
+        } catch {
+            saveError = error.localizedDescription
+            return
         }
-
+        didSave = true
         dismiss()
     }
 }

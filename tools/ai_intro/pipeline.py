@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,7 +48,7 @@ WORKDIR = Path(os.environ.get("PL_AI_INTRO_WORKDIR", "/tmp/pl-ai-intro")).expand
 
 
 def connect(db: Path, *, readonly: bool = False) -> sqlite3.Connection:
-    uri = f"file:{db}?mode=ro" if readonly else f"file:{db}"
+    uri = db.resolve().as_uri() + ("?mode=ro" if readonly else "?mode=rw")
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     return conn
@@ -156,6 +157,7 @@ class BookRow:
     book_type: str | None
     douban_intro: str
     author_intro: str
+    store_uuid: str | None
 
     @property
     def track(self) -> str:
@@ -172,6 +174,7 @@ class BookRow:
             "year": self.year,
             "isbn": self.isbn or None,
             "book_type": self.book_type or None,
+            "store_uuid": self.store_uuid,
             "douban_intro": intro[:DOUBAN_INTRO_CAP],
             "author_intro": self.author_intro[:DOUBAN_INTRO_CAP],
         }
@@ -180,8 +183,19 @@ class BookRow:
         return payload
 
 
+def store_uuid(conn: sqlite3.Connection) -> str | None:
+    has_metadata = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='Z_METADATA' AND type='table'"
+    ).fetchone()
+    if has_metadata:
+        row = conn.execute("SELECT Z_UUID FROM Z_METADATA LIMIT 1").fetchone()
+        return row[0] if row else None
+    return None
+
+
 def load_books(db: Path, *, only_empty: bool) -> list[BookRow]:
     conn = connect(db, readonly=True)
+    source_uuid = store_uuid(conn)
     where = ""
     if only_empty:
         where = "WHERE ZBOOKINTRODUCTION IS NULL OR ZBOOKINTRODUCTION = ''"
@@ -204,6 +218,7 @@ def load_books(db: Path, *, only_empty: bool) -> list[BookRow]:
             book_type=r["ZBOOKTYPE"],
             douban_intro=(r["ZBOOKDESCRIPTION"] or "").strip(),
             author_intro=(r["ZAUTHORDESCRIPTION"] or "").strip(),
+            store_uuid=source_uuid,
         )
         for r in rows
     ]
@@ -282,6 +297,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
             missing_batches.append(batch_id)
             continue
 
+        if payload.get("batch_id") != batch_id:
+            rejected.append({"batch_id": batch_id, "pk": None, "reasons": ["输出批次编号不一致"]})
+            continue
         by_pk = {b["pk"]: b for b in inputs[batch_id]["books"]}
         results_in_batch = payload.get("results", [])
         for dupe_pk in duplicate_pks(
@@ -305,6 +323,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 )
                 continue
             seen.add(pk)
+            if result.get("title") != source["title"]:
+                rejected.append({"batch_id": batch_id, "pk": pk, "reasons": ["输出书名与批次输入不一致"]})
+                continue
             if result.get("status") == "insufficient_data":
                 insufficient.append(
                     {
@@ -336,7 +357,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 accepted.append(
                     {
                         "pk": pk,
-                        "title": source["title"],
+                        **{key: source[key] for key in WRITE_IDENTITY if key in source},
+                        "store_uuid": source.get("store_uuid"),
                         "intro": normalize_indent(result["intro"]),
                     }
                 )
@@ -644,24 +666,67 @@ def cmd_ingest_text(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
-def cmd_write_db(args: argparse.Namespace) -> int:
-    records = json.loads(args.merged.read_text(encoding="utf-8"))
-    conn = connect(args.db)
-    updated = 0
-    for record in records:
-        cursor = conn.execute(
-            "UPDATE ZBOOK SET ZBOOKINTRODUCTION = ? WHERE Z_PK = ?",
-            (record["intro"], record["pk"]),
-        )
-        updated += cursor.rowcount
-    conn.commit()
-    filled = conn.execute(
-        "SELECT COUNT(*) FROM ZBOOK WHERE ZBOOKINTRODUCTION IS NOT NULL AND ZBOOKINTRODUCTION <> ''"
-    ).fetchone()[0]
-    conn.close()
-    print(f"写回 {updated} 行；库内非空 AI介绍 现为 {filled} 条")
-    return 0 if updated == len(records) else 1
+WRITE_IDENTITY = {
+    "title": "ZTITLE", "author": "ZAUTHOR", "isbn": "ZISBN", "publisher": "ZPUBLISHER",
+    "weread_id": "ZWEREADBOOKID", "book_type": "ZBOOKTYPE",
+}
 
+
+def legacy_inputs(directory: Path) -> dict:
+    """Resolve older title-only merged rows against the input from that same run."""
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    books = {}
+    for item in manifest:
+        batch_id = item["batch_id"]
+        if not re.fullmatch(r"[0-9]+", batch_id):
+            raise ValueError("批次编号无效")
+        batch = json.loads((directory / "in" / f"batch_{batch_id}.json").read_text(encoding="utf-8"))
+        if batch["batch_id"] != batch_id or len(batch["books"]) != item["count"]:
+            raise ValueError("输入批次与清单不一致")
+        for book in batch["books"]:
+            if book["pk"] in books:
+                raise ValueError("输入批次有重复主键")
+            books[book["pk"]] = book
+    return books
+
+
+def cmd_write_db(args: argparse.Namespace) -> int:
+    try:
+        records = json.loads(args.merged.read_text(encoding="utf-8"))
+        if not isinstance(records, list):
+            raise ValueError("合并文件格式无效")
+        inputs = legacy_inputs(args.merged.parent) if any("author" not in r for r in records) else {}
+        with closing(connect(args.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            source_uuid = store_uuid(conn)
+            updates = []
+            seen = set()
+            for record in records:
+                pk = record["pk"]
+                if type(pk) is not int or pk in seen or not isinstance(record["intro"], str):
+                    raise ValueError("主键重复或记录格式无效")
+                seen.add(pk)
+                identity = record if "author" in record else inputs[pk]
+                if not identity.get("title") or identity["title"] != record["title"] or "author" not in identity:
+                    raise ValueError(f"主键 {pk} 缺少可核对的书目身份")
+                if identity.get("store_uuid") and identity["store_uuid"] != source_uuid:
+                    raise ValueError("数据库标识与生成批次时不同")
+                columns = [WRITE_IDENTITY[key] for key in WRITE_IDENTITY if key in identity]
+                row = conn.execute(
+                    f"SELECT {', '.join(columns)} FROM ZBOOK WHERE Z_PK = ?", (pk,)
+                ).fetchone()
+                if row is None or any((row[col] or "") != (identity[key] or "")
+                                      for key, col in WRITE_IDENTITY.items() if key in identity):
+                    raise ValueError(f"主键 {pk} 的书目与输入不一致")
+                updates.append((record["intro"], pk))
+            written = conn.executemany("UPDATE ZBOOK SET ZBOOKINTRODUCTION=? WHERE Z_PK=?", updates)
+            if written.rowcount != len(updates):
+                raise ValueError("写入行数与批次不符")
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        print(f"写回已取消：{exc}", file=sys.stderr)
+        return 1
+    print(f"写回 {len(updates)} 行")
+    return 0
 
 # --------------------------------------------------------------------------- #
 # 6. checkpoint —— 把 WAL 并回主文件，保证成品是自包含单文件
@@ -709,7 +774,7 @@ def _write_intro_xlsx(path: Path, records: list[dict], *, sheet_title: str) -> N
     for cell in ws[1]:
         cell.font = Font(bold=True)
 
-    for record in records:
+    for row_number, record in enumerate(records, start=2):
         intro = record.get("intro") or ""
         ws.append(
             [
@@ -722,6 +787,9 @@ def _write_intro_xlsx(path: Path, records: list[dict], *, sheet_title: str) -> N
                 len(intro),
             ]
         )
+
+        for column in range(1, 7):
+            ws.cell(row_number, column).data_type = "s"
 
     widths = {"A": 32, "B": 20, "C": 22, "D": 18, "E": 14, "F": 100, "G": 8}
     for column, width in widths.items():

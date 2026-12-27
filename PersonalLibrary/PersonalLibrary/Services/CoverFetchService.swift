@@ -41,7 +41,16 @@ actor AsyncSemaphore {
 final class CoverImageCache: @unchecked Sendable {
     static let shared = CoverImageCache()
 
-    private let cache = NSCache<NSString, UIImage>()
+    private final class Entry {
+        let image: UIImage
+        let version: BookCoverSnapshot?
+        init(_ image: UIImage, version: BookCoverSnapshot?) {
+            self.image = image
+            self.version = version
+        }
+    }
+
+    private let cache = NSCache<NSObject, Entry>()
     private let lock = NSLock()
 
     init() {
@@ -49,22 +58,27 @@ final class CoverImageCache: @unchecked Sendable {
         cache.totalCostLimit = 100 * 1024 * 1024  // 100MB 上限
     }
 
-    func image(for key: String) -> UIImage? {
+    func image(for key: AnyHashable, version: BookCoverSnapshot? = nil) -> UIImage? {
         lock.lock()
         defer { lock.unlock() }
-        return cache.object(forKey: key as NSString)
+        guard let entry = cache.object(forKey: key as NSObject) else { return nil }
+        guard entry.version == version else {
+            cache.removeObject(forKey: key as NSObject)
+            return nil
+        }
+        return entry.image
     }
 
-    func set(_ image: UIImage, for key: String) {
+    func set(_ image: UIImage, for key: AnyHashable, version: BookCoverSnapshot? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        cache.setObject(image, forKey: key as NSString)
+        cache.setObject(Entry(image, version: version), forKey: key as NSObject)
     }
 
-    func remove(for key: String) {
+    func remove(for key: AnyHashable) {
         lock.lock()
         defer { lock.unlock() }
-        cache.removeObject(forKey: key as NSString)
+        cache.removeObject(forKey: key as NSObject)
     }
 }
 
@@ -89,6 +103,30 @@ enum CoverImageDomainPolicy {
     }
 }
 
+/// 只为指定的目录资源生成公开请求头；重定向时也只带这些固定值。
+enum CatalogCoverResource {
+    case directImage, image, page, search
+
+    var maximumResponseBytes: Int {
+        switch self {
+        case .directImage, .image: 5 * 1024 * 1024
+        case .page: 2_000_000
+        case .search: 512 * 1024
+        }
+    }
+
+    func applyPublicHeaders(to request: inout URLRequest) {
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                         forHTTPHeaderField: "User-Agent")
+        switch self {
+        case .directImage: request.setValue("https://book.douban.com/", forHTTPHeaderField: "Referer")
+        case .image: request.setValue("https://book.douban.com", forHTTPHeaderField: "Referer")
+        case .page: request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        case .search: break
+        }
+    }
+}
+
 // MARK: - 封面获取服务
 
 /// 封面图片获取服务
@@ -96,6 +134,21 @@ enum CoverImageDomainPolicy {
 actor CoverFetchService {
 
     static let shared = CoverFetchService()
+
+    private let hostResolver: any AIHostAddressResolving
+    private let transport: any AIPinnedHTTPTransport
+
+    init(hostResolver: any AIHostAddressResolving = SystemAIHostResolver(),
+         transport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport()) {
+        self.hostResolver = hostResolver
+        self.transport = transport
+    }
+
+    private func data(for url: URL, resource: CatalogCoverResource) async throws -> (Data, URLResponse) {
+        let client = SecureAIHTTPDataClient(maximumResponseBytes: resource.maximumResponseBytes,
+            purpose: .catalogCover(resource), hostResolver: hostResolver, transport: transport)
+        return try await client.data(for: URLRequest(url: url, timeoutInterval: resource == .search ? 10 : 15))
+    }
 
     private var inFlightRequests: Set<String> = []
 
@@ -138,14 +191,8 @@ actor CoverFetchService {
         defer { inFlightRequests.remove(doubanURL) }
 
         do {
-            // 必须用桌面 UA，移动端 UA 会被豆瓣重定向到 404
-            var request = URLRequest(url: url)
-            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-            request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-            request.timeoutInterval = 15
-
             await DoubanRateLimiter.shared.wait()
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await self.data(for: url, resource: .page)
             guard let httpResponse = response as? HTTPURLResponse,
                   httpResponse.statusCode == 200 else {
                 AppLogger.debug("Douban HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)", category: "CoverFetch")
@@ -240,12 +287,8 @@ actor CoverFetchService {
         }
 
         do {
-            var request = URLRequest(url: url)
-            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-            request.timeoutInterval = 10
-
             await DoubanRateLimiter.shared.wait()
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await self.data(for: url, resource: .search)
             guard let httpResponse = response as? HTTPURLResponse,
                   httpResponse.statusCode == 200 else {
                 return nil
@@ -311,12 +354,7 @@ actor CoverFetchService {
               isAllowedDomain(convertedURL) else { return nil }
 
         do {
-            var request = URLRequest(url: url)
-            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-            request.setValue("https://book.douban.com/", forHTTPHeaderField: "Referer")
-            request.timeoutInterval = 15
-
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await data(for: url, resource: .directImage)
             guard let httpResponse = response as? HTTPURLResponse,
                   httpResponse.statusCode == 200 else {
                 return nil
@@ -373,29 +411,16 @@ actor CoverFetchService {
         return nil
     }
 
-    /// 封面图片最大允许 5MB
-    private static let maxImageSize = 5 * 1024 * 1024
-
     private func downloadImage(from urlStr: String) async -> Data? {
         // SSRF guard: 仅允许白名单域名 + https（覆盖从 og:image 抓到的 URL）
         guard isAllowedDomain(urlStr),
               let url = URL(string: urlStr),
               url.scheme == "https" else { return nil }
         do {
-            var request = URLRequest(url: url)
-            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
-            request.setValue("https://book.douban.com", forHTTPHeaderField: "Referer")
-            request.timeoutInterval = 15
-
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await self.data(for: url, resource: .image)
             guard let httpResponse = response as? HTTPURLResponse,
                   httpResponse.statusCode == 200 else {
                 AppLogger.debug("Image download HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)", category: "CoverFetch")
-                return nil
-            }
-            // 防止超大响应导致内存耗尽
-            guard data.count <= Self.maxImageSize else {
-                AppLogger.warning("Image too large: \(data.count) bytes, skipping", category: "CoverFetch")
                 return nil
             }
             return CoverImageProcessor.thumbnailData(from: data)  // 入口处压成缩略图，避免大图入库

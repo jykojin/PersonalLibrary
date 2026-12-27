@@ -14,7 +14,6 @@ struct DataBackupView: View {
     @State private var backupFileURL: URL?
     @State private var showingRestoreConfirm = false
     @State private var restoreFileURL: URL?
-    @State private var showingRestoreSuccess = false
     @State private var showingRestorePicker = false
 
     // Import/Export state
@@ -58,7 +57,7 @@ struct DataBackupView: View {
                         }
                     }
                 }
-                .disabled(isBackingUp)
+                .disabled(isBackingUp || isRestoring)
 
                 Button {
                     showingRestorePicker = true
@@ -71,7 +70,7 @@ struct DataBackupView: View {
                         }
                     }
                 }
-                .disabled(isRestoring)
+                .disabled(isBackingUp || isRestoring)
                 // 三个 fileImporter 必须各自挂在自己的按钮上：挂在同一个 List 上时
                 // SwiftUI 只让最后一个生效，前面的点了没反应。
                 .fileImporter(
@@ -87,7 +86,7 @@ struct DataBackupView: View {
             } header: {
                 Text("数据库")
             } footer: {
-                Text("备份整个数据库文件，恢复后需重启 App")
+                Text("备份包含书库和本地封面。恢复将在下次启动时生效。旧版备份只能恢复原文件中包含的内容。")
             }
 
             // MARK: - 书单导入/导出
@@ -179,12 +178,7 @@ struct DataBackupView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("当前数据将被覆盖，恢复后需重启 App 才能生效。确认恢复？")
-        }
-        .alert("恢复成功", isPresented: $showingRestoreSuccess) {
-            Button("好的") {}
-        } message: {
-            Text("数据库已恢复，请重启 App 以加载恢复的数据。")
+            Text("将校验所选备份。重启 App 后会切换到恢复的书库。确认恢复？")
         }
         .alert("导入完成", isPresented: $showingImportResult) {
             Button("好的") {}
@@ -216,6 +210,7 @@ struct DataBackupView: View {
         defer { isBackingUp = false }
 
         do {
+            if modelContext.hasChanges { try modelContext.save() }
             let info = try await BackupService.shared.createBackup()
             backupFileURL = info.url
             showingBackupShare = true
@@ -231,7 +226,7 @@ struct DataBackupView: View {
 
         do {
             try await BackupService.shared.restoreBackup(from: url)
-            showingRestoreSuccess = true
+            NotificationCenter.default.post(name: BackupService.restorePrepared, object: nil)
         } catch {
             errorMessage = error.localizedDescription
             showingError = true
@@ -245,7 +240,7 @@ struct DataBackupView: View {
         defer { isImporting = false }
 
         do {
-            let result = try await importExportService.importBooks(from: url, modelContext: modelContext)
+            let result = try await importExportService.importBooks(from: url, container: modelContext.container)
             importResult = result
 
             let record = ImportRecord(

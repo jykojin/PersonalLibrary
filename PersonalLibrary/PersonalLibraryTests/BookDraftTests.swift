@@ -55,6 +55,71 @@ struct BookDraftTests {
         ))
     }
 
+    @Test("单本补全返回时任一书目身份改变都丢弃整份候选")
+    func manualResultRequiresTheRequestedBook() {
+        let original = BookDraft(title: "原书", author: "原作者", isbn: "旧版")
+        var candidate = original
+        candidate.publisher = "原书的出版社"
+        let outcome = EnrichmentOutcome(originalDraft: original, draft: candidate, aiStatus: .found)
+        var markers = EnrichmentManualCommitMarkers()
+        markers.record(outcome, mode: .aiOnly)
+
+        for keyPath in [\BookDraft.title, \BookDraft.author] {
+            var other = original
+            other[keyPath: keyPath] += "（新）"
+            #expect(other.applyingFormOutcome(outcome, pageText: "") == nil)
+            #expect(!markers.forDraft(other).shouldRecordAICompletion)
+        }
+        var newEdition = original
+        newEdition.isbn = "新版"
+        #expect(newEdition.applyingFormOutcome(outcome, pageText: "") == nil)
+        #expect(!markers.forDraft(newEdition).shouldRecordAICompletion)
+        #expect(markers.forDraft(original).shouldRecordAICompletion)
+    }
+
+    @Test("微信补入的 ISBN 可作为后续检索依据，手改书名后不能使用旧候选")
+    func stagesWeReadMetadataForTheOriginalBook() throws {
+        let original = BookDraft(title: "原书", author: "原作者")
+        var metadata = WeReadEnrichResult()
+        metadata.isbn = "9780000000002"
+        metadata.publisher = "微信提供的出版社"
+        let requested = original.includingWeReadFormMetadata(metadata, requestedFor: original)
+        #expect(original.isbn == nil)
+        #expect(requested.isbn == metadata.isbn)
+        var candidate = requested
+        candidate.aiIntroduction = "核实后的简介"
+        let outcome = EnrichmentOutcome(originalDraft: requested, draft: candidate, aiStatus: .found)
+
+        var current = original
+        current.publisher = "手填出版社"
+        let staged = current.includingWeReadFormMetadata(metadata, requestedFor: original)
+        let applied = try #require(staged.applyingFormOutcome(outcome, pageText: ""))
+        #expect(applied.draft.publisher == "手填出版社")
+        #expect(applied.draft.aiIntroduction == "核实后的简介")
+        var markers = EnrichmentManualCommitMarkers()
+        markers.record(applied, mode: .aiOnly, original: original)
+        #expect(markers.forDraft(applied.draft).shouldRecordAICompletion)
+
+        current.title = "另一本书"
+        #expect(current.includingWeReadFormMetadata(metadata, requestedFor: original) == current)
+        #expect(current.applyingFormOutcome(outcome, pageText: "") == nil)
+    }
+
+    @Test("手填页数或日期尚未解析时只写回其他补全字段")
+    func preservesUnparsedFormText() throws {
+        let original = BookDraft(title: "书名", author: "作者")
+        var candidate = original
+        candidate.totalPages = 320
+        candidate.publishDate = PublicationDateParser.parse("2024-01")
+        candidate.publisher = "出版社"
+        let outcome = EnrichmentOutcome(originalDraft: original, draft: candidate)
+        let applied = try #require(original.applyingFormOutcome(
+            outcome, pageText: "三百余", publicationDateText: "2024-"
+        ))
+        #expect(applied.changedFields == [.publisher])
+        #expect(original.applyingFormOutcome(outcome, pageText: "")?.draft == candidate)
+    }
+
     @Test("出版日期统一解析年、年月和完整日期")
     func parsesSupportedPublicationDates() {
         let calendar = Calendar(identifier: .gregorian)

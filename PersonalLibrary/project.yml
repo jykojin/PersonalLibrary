@@ -7,6 +7,9 @@ options:
   developmentLanguage: zh-Hans
 
 packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: "0.9.20"
   CoreXLSX:
     url: https://github.com/CoreOffice/CoreXLSX
     from: "0.14.0"
@@ -29,7 +32,9 @@ targets:
       - path: PersonalLibrary
         excludes:
           - "**/.DS_Store"
+          - "Resources/BookIntroductionSeed.json"
     dependencies:
+      - package: ZIPFoundation
       - package: CoreXLSX
       - package: Objects2XLSX
     # iCloud entitlements 暂时禁用（免费开发者账号不支持）
@@ -74,7 +79,7 @@ targets:
         # PRODUCT_BUNDLE_IDENTIFIER 和 DEVELOPMENT_TEAM 由 Config.xcconfig 提供
         # （见 Config.xcconfig.example，复制后填入自己的值）
         CURRENT_PROJECT_VERSION: 1
-        MARKETING_VERSION: "0.69"
+        MARKETING_VERSION: "0.70"
         CODE_SIGN_STYLE: Automatic
         ENABLE_PREVIEWS: YES
         DEVELOPMENT_ASSET_PATHS: "\"PersonalLibrary/Preview Content\""
