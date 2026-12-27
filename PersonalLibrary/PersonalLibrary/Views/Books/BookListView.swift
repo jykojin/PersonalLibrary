@@ -34,6 +34,8 @@ struct BookListView: View {
     @Query(sort: \Book.addedDate, order: .reverse) private var books: [Book]
     @Query(sort: \Bookshelf.name) private var bookshelves: [Bookshelf]
     @Query private var allTags: [Tag]
+    @State private var pendingDuplicate: Book?
+    @State private var existingBook: Book?
     @State private var showingAddBook = false
     @State private var searchText = ""
     @State private var searchScope: SearchScope = .all
@@ -149,8 +151,14 @@ struct BookListView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showingAddBook) {
-                AddBookView()
+            .navigationDestination(item: $existingBook) { book in
+                BookDetailView(book: book)
+            }
+            .sheet(isPresented: $showingAddBook, onDismiss: {
+                existingBook = pendingDuplicate
+                pendingDuplicate = nil
+            }) {
+                AddBookView(onDuplicate: { pendingDuplicate = $0 })
             }
             .sheet(isPresented: $showAdvancedSearch) {
                 AdvancedSearchView { results, isArchivedScope in

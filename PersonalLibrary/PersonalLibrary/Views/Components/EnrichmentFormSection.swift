@@ -65,7 +65,7 @@ struct EnrichmentFormResult {
             switch mode {
             case .aiBibliographyOnly: completedScopeNotice = "书目资料已齐全，无需查询"
             case .aiIntroductionOnly: completedScopeNotice = "已有 AI 简介，无需生成"
-            case .full, .aiOnly: completedScopeNotice = nil
+            case .traditionalOnly, .full, .aiOnly: completedScopeNotice = nil
             }
         } else {
             completedScopeNotice = nil
@@ -182,20 +182,20 @@ struct EnrichmentFormResult {
         guard !isCancelled else { return nil }
         let recoveries = outcome.aiIssues.map(\.recovery)
         if recoveries.contains(.checkBookIdentity) {
-            return "请核对书名、作者和 ISBN，再重试「AI 智能补全」。"
+            return "请核对书名、作者和 ISBN，再重试「智能补全」。"
         }
         if recoveries.contains(.checkConfiguration) {
             return "请检查 AI 设置中的平台、模型和 API Key，再重试。"
         }
         if recoveries.contains(.retry) {
-            return "可重试「AI 智能补全」。若仍失败，请到 AI 设置测试连接。"
+            return "可重试「智能补全」。若仍失败，请到 AI 设置测试连接。"
         }
         if recoveries.contains(.retryContent) {
             switch rejectedContentStage {
-            case .facts: return "可点「AI 智能补全」重新查询书目资料。"
-            case .publication: return "可点「AI 智能补全」重新查询出版资料。"
+            case .facts: return "可点「智能补全」重新查询书目资料。"
+            case .publication: return "可点「智能补全」重新查询出版资料。"
             case .introduction: return nil
-            case nil: return "可点「AI 智能补全」重试未完成的步骤。"
+            case nil: return "可点「智能补全」重试未完成的步骤。"
             }
         }
         return nil
@@ -294,6 +294,7 @@ struct EnrichmentFactsPreview {
 
 struct EnrichmentFormSection: View {
     static let aiUsageNotice = "使用 AI 会将书名、作者等书目资料发给所选平台，并消耗 Token。评分、备注和划线不会随请求发送。"
+    @AppStorage(EnrichmentPreference.storageKey) private var preference = EnrichmentPreference.combined
     @State private var aiMode: EnrichmentMode = .aiOnly
     let canStart: Bool
     let isAIAvailable: Bool
@@ -326,11 +327,7 @@ struct EnrichmentFormSection: View {
                     Button("停止并填入已查资料", action: stop)
                 }
             } else {
-                Button { start(.full) } label: {
-                    Label("智能补全书籍信息", systemImage: "wand.and.stars")
-                }
-                .disabled(!canStart)
-                if isAIAvailable {
+                if preference == .ai && isAIAvailable {
                     Picker("AI 补全范围", selection: $aiMode) {
                         Text("书目和简介").tag(EnrichmentMode.aiOnly)
                         Text("仅补书目").tag(EnrichmentMode.aiBibliographyOnly)
@@ -338,11 +335,13 @@ struct EnrichmentFormSection: View {
                     }
                     .pickerStyle(.menu)
                 }
-                Button { start(aiMode) } label: {
-                    Label("AI 智能补全", systemImage: "sparkles")
+                Button {
+                    start(preference.mode(aiScope: aiMode))
+                } label: {
+                    Label("智能补全", systemImage: "wand.and.stars")
                 }
-                .disabled(!canStart || !isAIAvailable)
-                if !isAIAvailable {
+                .disabled(!canStart || (preference == .ai && !isAIAvailable))
+                if preference != .traditional && !isAIAvailable {
                     NavigationLink("配置 AI 智能补全") { AISettingsView() }
                 }
                 if let result { feedback(result) }
@@ -352,10 +351,13 @@ struct EnrichmentFormSection: View {
         } footer: {
             if !canStart {
                 Text("先填写书名或 ISBN，即可查找缺失资料。")
-            } else if isAIAvailable {
-                Text("「智能补全书籍信息」先查书目网站，再用 AI 核实缺项。补书目时会一并查找封面。「仅生成简介」可单独使用。\(Self.aiUsageNotice)")
             } else {
-                Text("智能补全会从书目网站查找资料和缺失的封面。如需生成简介，请先配置支持联网检索的模型。")
+                Text("当前方式：\(preference.title)。可在设置的「智能服务」中更改。")
+                if preference != .traditional && isAIAvailable {
+                    Text(Self.aiUsageNotice)
+                } else if preference == .combined {
+                    Text("AI 尚不可用，本次仅使用传统搜索。")
+                }
             }
         }
     }

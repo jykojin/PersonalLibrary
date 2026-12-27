@@ -48,7 +48,7 @@ struct AIEnrichmentServiceTests {
         #expect(stage == (publicationFollowUp ? .publication : .facts))
         #expect(feedback.headline == "AI 返回的\(subject)未通过校验")
         #expect(feedback.issue == AIEnrichmentContractError.invalidJSON.localizedDescription)
-        #expect(feedback.nextStep == "可点「AI 智能补全」重新查询\(subject)。")
+        #expect(feedback.nextStep == "可点「智能补全」重新查询\(subject)。")
         #expect(!feedback.showsConfigurationLink)
     }
 

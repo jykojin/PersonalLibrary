@@ -43,6 +43,50 @@ final class PersonalLibraryUITests: XCTestCase {
     }
 
     @MainActor
+    func testBatchToolsUseSelectedEnrichmentMethod() throws {
+        let app = XCUIApplication()
+        app.launchArguments += ["-bookEnrichmentPreference", "traditional"]
+        app.launch()
+        app.tabBars.buttons["更多"].tap()
+        app.buttons["数据维护"].tap()
+        app.buttons["批量工具"].tap()
+
+        let start = app.buttons["智能补全纸质书"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        XCTAssertTrue(start.isEnabled)
+        XCTAssertTrue(app.buttons["智能补全电子书"].isEnabled)
+        XCTAssertFalse(app.buttons["批量 AI 智能补全"].exists)
+        XCTAssertTrue(app.staticTexts.containing(
+            NSPredicate(format: "label CONTAINS %@", "当前方式：传统搜索补全")
+        ).firstMatch.exists)
+    }
+
+    @MainActor
+    func testDuplicateISBNOpensExistingDetail() throws {
+        let app = XCUIApplication()
+        app.launch()
+        let isbn = "978" + String(Int.random(in: 1000000000...9999999999))
+        let title = "Duplicate ISBN " + isbn
+        let add = app.navigationBars.buttons["plus"]
+        add.tap()
+        func fill(_ fieldName: String, _ value: String) {
+            let field = app.textFields[fieldName]
+            for _ in 0..<4 where !field.isHittable { app.swipeUp() }
+            field.tap()
+            field.typeText(value)
+        }
+        fill("ISBN", isbn)
+        fill("书名", title)
+        fill("作者", "Test Author")
+        app.navigationBars.buttons["保存"].tap()
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.tap()
+        fill("ISBN", isbn)
+        app.buttons["查询书籍信息"].tap()
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testAddBookFlow() throws {
         let app = XCUIApplication()
         app.launch()
@@ -53,13 +97,13 @@ final class PersonalLibraryUITests: XCTestCase {
         // 验证添加书籍表单出现
         XCTAssertTrue(app.navigationBars["添加新书"].exists)
 
-        let full = app.buttons["智能补全书籍信息"]
-        // Form 只创建视口附近的行，第二个按钮和页脚可能在首个按钮下方一屏。
+        let full = app.buttons["智能补全"]
+        // Form 只创建视口附近的行，向上滑动直到补全区域可见。
         let hint = app.staticTexts["先填写书名或 ISBN，即可查找缺失资料。"]
         for _ in 0..<5 where !hint.exists { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(full.exists)
         XCTAssertFalse(full.isEnabled)
-        XCTAssertFalse(app.buttons["AI 智能补全"].isEnabled)
+        XCTAssertFalse(app.buttons["AI 智能补全"].exists)
         XCTAssertTrue(hint.exists)
 
         let title = app.textFields["书名"]

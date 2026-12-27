@@ -513,7 +513,7 @@ struct EditBookView: View {
         let originalBookType = bookType
         async let initialCover = mode == .aiIntroductionOnly ? nil : loadCover(for: original.identity)
         var weReadReport: WeReadFormReport?
-        if mode == .full, original.hasSameBookIdentity(as: BookDraft(book: book)),
+        if mode.usesTraditionalSources, original.hasSameBookIdentity(as: BookDraft(book: book)),
            let wereadId = book.wereadBookId, !wereadId.isEmpty {
             weReadReport = await fillFromWeRead(bookId: wereadId, original: original)
         }
@@ -525,7 +525,7 @@ struct EditBookView: View {
         }
         let draft = beforeLookup.includingWeReadFormMetadata(weReadReport?.metadata, requestedFor: original)
         let outcome = await EnrichmentBackgroundExecution().run(
-            named: mode == .full ? "智能补全缺失信息" : "AI智能补全"
+            named: "智能补全"
         ) {
             let coordinator = EnrichmentCoordinator.live(
                 onVerifiedFacts: { pendingFacts = EnrichmentOutcome(originalDraft: beforeLookup, draft: $0) },

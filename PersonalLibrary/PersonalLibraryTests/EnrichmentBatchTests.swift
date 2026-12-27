@@ -5,6 +5,16 @@ import Testing
 
 @Suite("Enrichment Batch Tests")
 struct EnrichmentBatchTests {
+    @Test("传统阶段完成后组合模式仍可补 AI 缺项")
+    func combinedResumesAfterTraditional() {
+        let book = Book(title: "纸书", author: "作者", bookType: .paper)
+        book.lastEnrichmentDate = Date()
+        #expect(EnrichmentBatchPolicy.isCandidate(book, bookType: .paper, mode: .full))
+        #expect(EnrichmentBatchPolicy.pendingMode(for: book, bookType: .paper, requested: .full) == .aiOnly)
+        book.lastAIEnrichmentDate = Date()
+        #expect(!EnrichmentBatchPolicy.isCandidate(book, bookType: .paper, mode: .full))
+    }
+
     @Test("只生成简介后仍允许整书批量补查缺失的书目资料")
     func introductionAloneLeavesBookEligibleForFullAIEnrichment() {
         let book = Book(title: "问道", author: "林泰")
@@ -17,7 +27,7 @@ struct EnrichmentBatchTests {
         markers.record(outcome, mode: .aiIntroductionOnly)
         #expect(!markers.shouldRecordAICompletion)
         outcome.apply(to: book)
-        #expect(EnrichmentBatchPolicy.isCandidate(book, mode: .aiOnly))
+        #expect(EnrichmentBatchPolicy.isCandidate(book, bookType: book.bookType, mode: .aiOnly))
 
         // The existing background introduction queue still records its own terminal attempts.
         EnrichmentBatchCommit.apply(outcome, to: book, mode: .aiIntroductionOnly)
@@ -76,7 +86,7 @@ struct EnrichmentBatchTests {
 
         let snapshot = try #require(try EnrichmentBookPersistence.eligibleBatchSnapshot(
             for: book.persistentModelID,
-            mode: .full,
+            bookType: .paper, mode: .full,
             in: container
         ))
         var enriched = snapshot.draft
@@ -94,7 +104,7 @@ struct EnrichmentBatchTests {
         let committed = try #require(try EnrichmentBookPersistence.commitBatch(
             outcome,
             to: book.persistentModelID,
-            mode: .full,
+            bookType: .paper, mode: .full,
             in: container
         ))
 
@@ -129,7 +139,7 @@ struct EnrichmentBatchTests {
         let id = book.persistentModelID
         let result = try weRead
             ? EnrichmentBookPersistence.commitWeRead(outcome, to: id, in: container)
-            : EnrichmentBookPersistence.commitBatch(outcome, to: id, mode: .full, in: container)
+            : EnrichmentBookPersistence.commitBatch(outcome, to: id, bookType: .paper, mode: .full, in: container)
         #expect(result == nil)
         let latest = try #require(ModelContext(container).fetch(FetchDescriptor<Book>()).first)
         #expect(latest.totalPages == 0)
@@ -157,7 +167,7 @@ struct EnrichmentBatchTests {
 
         let snapshot = try #require(try EnrichmentBookPersistence.eligibleBatchSnapshot(
             for: book.persistentModelID,
-            mode: .full,
+            bookType: .paper, mode: .full,
             in: container
         ))
         var enriched = snapshot.draft
@@ -173,13 +183,13 @@ struct EnrichmentBatchTests {
 
         #expect(try EnrichmentBookPersistence.eligibleBatchSnapshot(
             for: book.persistentModelID,
-            mode: .full,
+            bookType: .paper, mode: .full,
             in: container
         ) == nil)
         #expect(try EnrichmentBookPersistence.commitBatch(
             outcome,
             to: book.persistentModelID,
-            mode: .full,
+            bookType: .paper, mode: .full,
             in: container
         ) == nil)
 
@@ -219,22 +229,21 @@ struct EnrichmentBatchTests {
         #expect(try EnrichmentBookPersistence.commitBatch(
             outcome,
             to: id,
-            mode: .full,
+            bookType: .paper, mode: .full,
             in: container
         ) == nil)
     }
 
-    @Test("普通批量仅选纸质书，AI 批量覆盖所有载体")
-    func candidateScopesDifferByMode() {
-        let paper = Book(title: "纸书", author: "作者", bookType: .paper)
-        let ebook = Book(title: "电子书", author: "作者", bookType: .ebook)
-
-        #expect(EnrichmentBatchPolicy.isCandidate(paper, mode: .full))
-        #expect(!EnrichmentBatchPolicy.isCandidate(ebook, mode: .full))
-        #expect(EnrichmentBatchPolicy.isCandidate(ebook, mode: .aiOnly))
-
-        ebook.isArchived = true
-        #expect(!EnrichmentBatchPolicy.isCandidate(ebook, mode: .aiOnly))
+    @Test("两类批量入口均按所选载体筛选", arguments: [EnrichmentMode.full, .traditionalOnly, .aiOnly])
+    func candidateScopeFollowsBookType(mode: EnrichmentMode) {
+        for target in [BookType.paper, .ebook] {
+            for type in BookType.allCases {
+                let book = Book(title: "示例", author: "作者", bookType: type)
+                #expect(EnrichmentBatchPolicy.isCandidate(book, bookType: target, mode: mode) == (target == type))
+                book.isArchived = true
+                #expect(!EnrichmentBatchPolicy.isCandidate(book, bookType: target, mode: mode))
+            }
+        }
     }
 
     @Test("普通批量保留两秒节奏，AI 批量不额外等待")

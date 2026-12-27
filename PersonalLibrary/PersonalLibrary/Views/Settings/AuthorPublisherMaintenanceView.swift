@@ -31,6 +31,7 @@ struct DataMaintenanceView: View {
     @State private var cleanResultMessage = ""
 
     // 批量增补进度
+    @AppStorage(EnrichmentPreference.storageKey) private var preference = EnrichmentPreference.combined
     @State private var batch = BatchEnrichmentState.shared
     @State private var aiAvailability = AIConfigAvailability.shared
 
@@ -125,35 +126,25 @@ struct DataMaintenanceView: View {
             }
 
             Section {
-                Button {
-                    if batch.current() {
+                if batch.current() {
+                    Button(batch.isStopping ? "正在停止…" : "停止补全", role: .destructive) {
                         batch.cancel()
-                    } else {
-                        batch.start { await batchEnrichPaperBooks() }
                     }
-                } label: {
-                    HStack {
-                        Label(
-                            batch.current() ? (batch.isStopping ? "正在停止…" : "停止补全") : "批量补全纸质书信息",
-                            systemImage: batch.current() ? "stop.circle" : "book.closed"
-                        )
-                        .foregroundStyle(batch.current() ? .red : .accentColor)
-                        Spacer()
-                        if batch.current() {
-                            ProgressView().controlSize(.small)
+                    .disabled(batch.isStopping)
+                } else {
+                    ForEach([BookType.paper, .ebook], id: \.self) { bookType in
+                        Button {
+                            let mode: EnrichmentMode = preference == .combined && !aiAvailability.isAvailable
+                                ? .traditionalOnly : preference.mode()
+                            batch.start { await batchEnrich(bookType: bookType, mode: mode) }
+                        } label: {
+                            Label("智能补全\(bookType.rawValue)", systemImage: bookType == .paper ? "book.closed" : "ipad")
                         }
+                        .disabled(isCleaning || (preference == .ai && !aiAvailability.isAvailable))
                     }
                 }
-                .disabled(isCleaning || batch.isStopping)
 
-                Button {
-                    batch.start { await batchAIEnrichBooks() }
-                } label: {
-                    Label("批量 AI 智能补全", systemImage: "sparkles")
-                }
-                .disabled(isCleaning || batch.current() || !aiAvailability.isAvailable)
-
-                if EnrichmentBatchPolicy.shouldShowAISettingsLink(
+                if preference != .traditional && EnrichmentBatchPolicy.shouldShowAISettingsLink(
                     isAIAvailable: aiAvailability.isAvailable
                 ) {
                     NavigationLink("配置 AI 智能补全") {
@@ -163,7 +154,12 @@ struct DataMaintenanceView: View {
             } header: {
                 Text("信息补全")
             } footer: {
-                Text("普通补全先查纸质书的书目网站，已配置 AI 时继续查找缺项。批量 AI 可处理各类未归档图书，每本完成后自动保存。\(EnrichmentFormSection.aiUsageNotice)")
+                Text("当前方式：\(preference.title)。仅处理所选类型中未归档的图书，每本完成后自动保存。")
+                if preference != .traditional && aiAvailability.isAvailable {
+                    Text(EnrichmentFormSection.aiUsageNotice)
+                } else if preference == .combined {
+                    Text("AI 尚不可用，本次仅使用传统搜索。")
+                }
             }
 
             // 进度区域
@@ -557,43 +553,11 @@ struct DataMaintenanceView: View {
 
     // MARK: - 批量补全（统一入口）
 
-    private func batchEnrichPaperBooks() async {
-        let bookIDs = allBooks.filter { EnrichmentBatchPolicy.isCandidate($0, mode: .full) }
+    private func batchEnrich(bookType: BookType, mode: EnrichmentMode) async {
+        let bookIDs = allBooks.filter { EnrichmentBatchPolicy.isCandidate($0, bookType: bookType, mode: mode) }
             .map(\.persistentModelID)
-
-        await batchEnrich(
-            bookIDs: bookIDs,
-            mode: .full,
-            label: "paper",
-            emptyMessage: "没有待批量补全的纸质书。已处理过的书可在编辑页单独重试。"
-        )
-    }
-
-    private func batchAIEnrichBooks() async {
-        let bookIDs = allBooks.filter { EnrichmentBatchPolicy.isCandidate($0, mode: .aiOnly) }
-            .map(\.persistentModelID)
-
-        await batchEnrich(
-            bookIDs: bookIDs,
-            mode: .aiOnly,
-            label: "ai",
-            emptyMessage: "没有待批量 AI 补全的图书。已处理过的书可在编辑页单独重试。"
-        )
-    }
-
-    /// 通用批量补全逻辑
-    /// - Parameters:
-    ///   - bookIDs: 待处理书籍的 PersistentIdentifier 列表
-    ///   - label: 日志标签（"paper" / "weread"）
-    ///   - emptyMessage: 无需补全时的提示
-    private func batchEnrich(
-        bookIDs: [SwiftData.PersistentIdentifier],
-        mode: EnrichmentMode,
-        label: String,
-        emptyMessage: String
-    ) async {
         guard !bookIDs.isEmpty else {
-            batch.completionMessage = emptyMessage
+            batch.completionMessage = "没有待批量补全的\(bookType.rawValue)。已处理过的书可在编辑页单独重试。"
             return
         }
 
@@ -650,9 +614,9 @@ struct DataMaintenanceView: View {
             for (index, bookID) in bookIDs.enumerated() {
                 if Task.isCancelled { break }
 
-                let snapshot: EnrichmentBookSnapshot?
+                let snapshot: (draft: BookDraft, mode: EnrichmentMode)?
                 do {
-                    snapshot = try EnrichmentBookPersistence.eligibleBatchSnapshot(for: bookID, mode: mode, in: container)
+                    snapshot = try EnrichmentBookPersistence.eligibleBatchSnapshot(for: bookID, bookType: bookType, mode: mode, in: container)
                     if snapshot == nil { summary.recordSkipped() }
                 } catch {
                     snapshot = nil
@@ -663,6 +627,7 @@ struct DataMaintenanceView: View {
                     await MainActor.run { self.batch.summary = currentSummary }
                     continue
                 }
+                let mode = snapshot.mode
                 let title = snapshot.draft.title
 
                 let primaryAuthor = snapshot.draft.author.trimmingCharacters(in: .whitespaces)
@@ -683,10 +648,10 @@ struct DataMaintenanceView: View {
                     localAuthorDescription: localAuthorDescription
                 )
                 let tFill1 = CFAbsoluteTimeGetCurrent()
-                AppLogger.perf("\(label)[\(index+1)/\(totalCount)] \(title) | enrich:\(Int((tFill1-tFill0)*1000))ms fields:\(outcome.changedFields.count)", category: "BatchEnrich")
+                AppLogger.perf("\(mode)[\(index+1)/\(totalCount)] \(title) | enrich:\(Int((tFill1-tFill0)*1000))ms fields:\(outcome.changedFields.count)", category: "BatchEnrich")
 
                 do {
-                    if let committed = try EnrichmentBookPersistence.commitBatch(outcome, to: bookID, mode: mode, in: container) {
+                    if let committed = try EnrichmentBookPersistence.commitBatch(outcome, to: bookID, bookType: bookType, mode: mode, in: container) {
                         summary.record(committed)
                     } else {
                         summary.recordSkipped(outcome)
@@ -717,7 +682,7 @@ struct DataMaintenanceView: View {
 
         // 当外层 task 被取消（用户点停止）时，把取消传播到 detached task
         let (summary, stopReason) = await EnrichmentBackgroundExecution().run(
-            named: mode == .aiOnly ? "批量 AI 智能补全" : "批量补全图书信息"
+            named: "批量智能补全"
         ) {
             await withTaskCancellationHandler {
                 await detachedTask.value

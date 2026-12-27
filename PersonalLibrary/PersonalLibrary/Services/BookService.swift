@@ -126,16 +126,16 @@ enum ISBNDuplicateChecker {
     /// - Returns: 已有的书籍，如果没找到返回 nil
     @MainActor
     static func findExisting(isbn: String, bookType: BookType? = nil, in context: ModelContext) -> Book? {
-        matchingBooks(isbn: isbn, in: context).first { book in
+        matchingBooks(isbn: isbn, in: context) { book in
             guard let bookType else { return true }
             return book.bookType == bookType
-        }
+        }.first
     }
 
     /// 查找同 ISBN 但载体不同的版本（用于"你已有电子书版"这类温和提示）。
     @MainActor
     static func findOtherEditions(isbn: String, excluding bookType: BookType, in context: ModelContext) -> [Book] {
-        matchingBooks(isbn: isbn, in: context).filter { $0.bookType != bookType }
+        matchingBooks(isbn: isbn, in: context) { $0.bookType != bookType }
     }
 
     /// 取出所有 ISBN 匹配的书（已做连字符等格式归一化）。
@@ -145,7 +145,7 @@ enum ISBNDuplicateChecker {
     /// 导致已存在的书被重复添加（真实案例：《我已经没有烦恼了》排在最末）。
     /// 匹配必须下推到数据库 predicate，不受任何条数上限影响。
     @MainActor
-    private static func matchingBooks(isbn: String, in context: ModelContext) -> [Book] {
+    private static func matchingBooks(isbn: String, in context: ModelContext, matchesType: (Book) -> Bool) -> [Book] {
         let cleaned = cleanISBN(isbn)
         guard !cleaned.isEmpty else { return [] }
 
@@ -157,7 +157,7 @@ enum ISBNDuplicateChecker {
             let descriptor = FetchDescriptor<Book>(
                 predicate: #Predicate { $0.isbn == candidate }
             )
-            for book in (try? context.fetch(descriptor)) ?? [] where seen.insert(book.persistentModelID).inserted {
+            for book in (try? context.fetch(descriptor)) ?? [] where matchesType(book) && seen.insert(book.persistentModelID).inserted {
                 result.append(book)
             }
         }
@@ -167,7 +167,7 @@ enum ISBNDuplicateChecker {
         if result.isEmpty {
             let all = (try? context.fetch(FetchDescriptor<Book>(predicate: #Predicate { $0.isbn != nil }))) ?? []
             result = all.filter { book in
-                guard let bookISBN = book.isbn else { return false }
+                guard matchesType(book), let bookISBN = book.isbn else { return false }
                 return cleanISBN(bookISBN) == cleaned
             }
         }

@@ -48,6 +48,21 @@ struct EnrichmentCoordinatorTests {
         #expect(outcome.draft.aiIntroduction == "AI简介")
     }
 
+    @Test("传统搜索只采用普通来源，即使 AI 已配置也不发起请求")
+    func traditionalModeSkipsAI() async {
+        let recorder = CoordinatorRecorder()
+        let coordinator = EnrichmentCoordinator(
+            metadataLookup: StubBookMetadataLookup(recorder: recorder),
+            aiEnricher: StubAIEnricher(recorder: recorder)
+        )
+        let draft = BookDraft(title: "示例图书", author: "示例作者")
+        let outcome = await coordinator.enrich(draft, mode: .traditionalOnly, localAuthorDescription: nil)
+
+        #expect(await recorder.values == ["metadata"])
+        #expect(outcome.draft.publisher == "普通来源出版社")
+        #expect(outcome.aiStatus == .notAttempted)
+    }
+
     @Test("aiOnly 跳过普通来源且只把仍为空的字段交给 AI")
     func aiOnlySkipsMetadata() async {
         let recorder = CoordinatorRecorder()

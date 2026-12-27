@@ -2,7 +2,7 @@
 
 > 本文是面向开发者（及 AI 协作）的**知识沉淀**：当前功能全景、架构、关键设计决策与踩坑、版本演进。
 > 与其它文档分工：`README.md` 对外介绍、`SETUP.md` 建工程步骤、`CLAUDE.md` 协作纪律与权限。**本文不重复这些，只记"为什么这么做 / 坑在哪"。**
-> 最后更新于 2026-12-27（v0.71）。第 6 节的早期里程碑沿用标签重排前的开发编号，正式版本以 Git 标签为准（见 `7f7183e`）。
+> 最后更新于 2026-12-27（v0.72）。第 6 节的早期里程碑沿用标签重排前的开发编号，正式版本以 Git 标签为准（见 `7f7183e`）。
 
 ---
 
@@ -13,15 +13,18 @@
 - **iPhone 14 Plus 是测试机**，后续测试包安装、问题复现和真机回归默认使用这台设备。
 - **iPhone 18 Pro 是生产环境**，承载日常使用的正式书库。
 
+**v0.72（构建 1）** 新增重复图书详情跳转、持久化补全方式、按载体启动批量补全。测试与安全审查见 [v0.72 交接记录](docs/reviews/2026-12-27-v072-handoff.md)。
+
 **v0.71（构建 1）** 包含扫码接续 AI、单本补封面、套书题名校验、百炼简介来源核验和手选封面的长按取图修复。读者可先保存已填入的书目，再单独重试简介。 [v0.71 源码](https://github.com/jykojin/PersonalLibrary/tree/v0.71)
 
 | 事项 | 已核实的情况与接手入口 |
 | --- | --- |
+| v0.72 发布验证 | iPhone 14 Plus 通过 801 项单元与集成测试、7 项 UI 测试，Release 安装并启动后回读为 0.72（构建 1）。Python 69 项测试及 Ruff 通过。 |
 | v0.71 发布验证 | 实现和长期回归在 `6764d4e`。本机 iOS 26.5 模拟器通过 803 项测试（798 项单元与集成、5 项 UI），零失败、零跳过。Python 69 项及 Ruff 检查全部通过。已核对真机 Release 包的签名与版本 0.71（构建 1）。GitHub Actions 的 CI 工作流在发布时处于手动停用状态。 |
 | 真机书库迁移 | 12 月 27 日已将 iPhone 18 Pro 的书库单向迁至 iPhone 14 Plus。14 Plus 运行 v0.71 正式包，微信读书自动同步已关闭。 [实机核验与回退备份](#iphone-14-plus-书库迁移) |
 | v0.70 安全与代码审查 | 5 项安全问题、11 项功能问题均已修复。报告末尾把每项旧行为、修复和对应的回归测试列在一起。 [逐项修复与回归](docs/reviews/2026-12-27-installed-app-security-and-code-review.md#v070-修复与回归) |
 | v0.70 发布基线 | 标签 `v0.70` 指向 `ca6ffb6`。本机 iOS 26.5 模拟器的 757 项单元与集成测试、5 项 UI 测试及 69 项 Python 测试全部通过。iPhone 18 Pro 从 0.69 覆盖安装并启动。 [v0.70 源码](https://github.com/jykojin/PersonalLibrary/tree/v0.70) |
-| AI 补全 | 百炼北京的 `qwen4-max` 已用真实请求验证。录入时可选「仅补书目」，需要时再生成简介。「查询详情」按实际采用的字段列出可打开的来源。配置入口为「更多 → AI 智能补全」。 |
+| AI 补全 | 百炼北京的 `qwen4-max` 已用真实请求验证。录入时可选「仅补书目」，需要时再生成简介。「查询详情」按实际采用的字段列出可打开的来源。配置入口为「更多 → 智能服务 → AI智能补全设置」。 |
 | 用户画像 | 暂停在设计阶段。草案拟在「统计」里按收藏、正在读、读完、高评分四种范围离线分析书的题材和特点，每项可下钻到计入的书。恢复时可从草案末尾的合成验收案例入手。 [用户画像设计草案](docs/superpowers/specs/2026-12-23-reader-profile-design.md) |
 
 **v0.70 期间的 30 本书百炼实测。** 首轮运行了全部 30 本，修复书目回复格式后重跑其中 28 本有书目缺项的书。格式拒绝从 22 本降至 0 本，取得新书目字段的从 4 本增至 19 本，书目阶段每本中位用时从 8.1 秒降至 4.4 秒。简介沿用首轮结果，16 本需要生成，14 本成功，中位 34.0 秒。合并两阶段后，29 本有缺项的书中，24 本至少补入一项，另 1 本原已齐全。
@@ -38,17 +41,17 @@
 
 ### 新书从录入到补全
 
-| 用户操作 | v0.71 行为 |
+| 用户操作 | v0.72 行为 |
 | --- | --- |
-| 扫条码 | 先检查是否已有同 ISBN、同载体的记录。依次查豆瓣、当当、Open Library、Google Books、Goodreads，第一条 ISBN 匹配的记录即结束网站查询，有封面地址便尝试下载。配置了可用 AI 时，扫码流程随后自动开始一次「书目和简介」，网站查无记录也可按 ISBN 继续。 [ISBN 查询](PersonalLibrary/PersonalLibrary/Services/ISBNLookupService.swift) · [表单取图与合并](PersonalLibrary/PersonalLibrary/Views/Books/AddBookISBNForm.swift) |
+| 扫条码 | 遇到相同 ISBN 与载体时直接打开已有详情，保存时也执行此检查。未命中时继续查询。依次查豆瓣、当当、Open Library、Google Books、Goodreads，第一条 ISBN 匹配的记录即结束网站查询，有封面地址便尝试下载。设置允许 AI 且配置可用时，扫码流程随后自动开始一次「书目和简介」，网站查无记录也可按 ISBN 继续。 [ISBN 查询](PersonalLibrary/PersonalLibrary/Services/ISBNLookupService.swift) · [表单取图与合并](PersonalLibrary/PersonalLibrary/Views/Books/AddBookISBNForm.swift) |
 | 手填书名、作者或 ISBN | 有书名或 ISBN 即可手动启动补全。手输 ISBN 后点「查询书籍信息」会查上述五站，再由用户决定何时调用 AI。 |
-| 点「智能补全书籍信息」 | 先复用同作者的本地简介，再按豆瓣、当当、Goodreads、Open Library 的顺序查剩余字段。有可用 AI 配置且仍有缺项时，继续核实书目或生成简介。 [补全协调器](PersonalLibrary/PersonalLibrary/Services/Enrichment/EnrichmentCoordinator.swift) |
-| 点「AI 智能补全」 | 默认「书目和简介」先核实缺失书目，必要时补查出版资料，再生成缺失的 AI 简介。可改选「仅补书目」或「仅生成简介」。只有简介校验失败时，点「仅重试简介」会直接发起简介任务。 [范围及结果提示](PersonalLibrary/PersonalLibrary/Views/Components/EnrichmentFormSection.swift) |
+| 点「智能补全」并选择传统或组合方式 | 先复用同作者的本地简介，再按豆瓣、当当、Goodreads、Open Library 的顺序查剩余字段。组合方式下有可用 AI 配置且仍有缺项时，继续核实书目或生成简介。 [补全协调器](PersonalLibrary/PersonalLibrary/Services/Enrichment/EnrichmentCoordinator.swift) |
+| 选 AI 方式后点「智能补全」 | 默认「书目和简介」先核实缺失书目，必要时补查出版资料，再生成缺失的 AI 简介。可改选「仅补书目」或「仅生成简介」。只有简介校验失败时，点「仅重试简介」会直接发起简介任务。 [范围及结果提示](PersonalLibrary/PersonalLibrary/Views/Components/EnrichmentFormSection.swift) |
 | 停止并保存 | 扫码等待接续 AI 时，点「停止查询并保留已查资料」可提前结束。进入 AI 阶段后使用补全区的停止按钮。书名、作者均已填入后，点「保存」写入书库。 [新增页](PersonalLibrary/PersonalLibrary/Views/Books/AddBookView.swift) |
 
-**单本补封面。** 新增和编辑页使用「智能补全书籍信息」、AI「书目和简介」或「仅补书目」时，表单同时查找缺失封面。它先尝试已有的目录图片地址。若有 ISBN，继续核对豆瓣条目、按 ISBN 查豆瓣和 Open Library。缺少 ISBN 时按书名及已知作者匹配。无法确定版本的多个候选会留空。当当书目提供的官方图片也可直接使用。表单展示封面及查找结果，点「保存」写入书库。「仅生成简介」只启动简介任务。 [目录封面服务](PersonalLibrary/PersonalLibrary/Services/CoverFetchService.swift)
+**单本补封面。** 新增和编辑页使用「智能补全」、AI「书目和简介」或「仅补书目」时，表单同时查找缺失封面。它先尝试已有的目录图片地址。若有 ISBN，继续核对豆瓣条目、按 ISBN 查豆瓣和 Open Library。缺少 ISBN 时按书名及已知作者匹配。无法确定版本的多个候选会留空。当当书目提供的官方图片也可直接使用。表单展示封面及查找结果，点「保存」写入书库。「仅生成简介」只启动简介任务。 [目录封面服务](PersonalLibrary/PersonalLibrary/Services/CoverFetchService.swift)
 
-**入库后补资料。** 打开详情，点右上角铅笔，在「书目信息补全」里选择入口，查看「查询详情」后点「保存」。有微信关联的记录在完整补全时会先核对连接，再读取微信资料。可在编辑页搜索封面或从相册选择，手选图片优先于同时返回的网络封面。 [编辑与保存](PersonalLibrary/PersonalLibrary/Views/Books/EditBookView.swift)
+**入库后补资料。** 打开详情，点右上角铅笔，在「书目信息补全」里点「智能补全」，查看「查询详情」后点「保存」。有微信关联的记录在完整补全时会先核对连接，再读取微信资料。可在编辑页搜索封面或从相册选择，手选图片优先于同时返回的网络封面。 [编辑与保存](PersonalLibrary/PersonalLibrary/Views/Books/EditBookView.swift)
 
 ### v0.71 实测与回归
 
@@ -228,6 +231,9 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ## 6. 版本演进时间线（按里程碑）
 
+- **v0.72（2026-12-27）** 新增与编辑统一补全入口，批量执行分为纸质书和电子书。组合批次按各阶段完成标记续查，ISBN 查重兼容不同载体混用带连字符和纯数字的写法。
+
+
 - **起步**：藏书 CRUD、扫码、书架/统计 Dashboard 重构、微信读书同步大修（状态/匹配/书架/性能）、批量评分、安全加固、测试、CI/CD、滚动性能优化（节流封面/防抖/缓存）。
 - **v0.5–0.6**：iCloud Drive 整库备份/恢复；作者/出版社维护（多值拆分）；后台同步实时进度；统一同步控制（接管后台同步、单一停止按钮、可取消）；导入完成 UX + 自动开启同步；自动同步（12h）；**同步历史记录**；默认 Skill 模式。
 - **v0.7**：README/回顾性 PRD；批量补全性能调优（burst→并发→最终顺序 2s、跳过 Google Books）；豆瓣限流 + 分源延迟日志；系统指标日志（verbose）；设置页显示版本号。
@@ -283,7 +289,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ---
 
-## 9. 修复追踪表（v0.59–v0.71，2026-08-09 ~ 12-27）
+## 9. 修复追踪表（v0.59–v0.72，2026-08-09 ~ 12-27）
 
 记录各版本集中排查的问题。每行给出 **症状 → 版本 → commit → 根因 → 防护测试**，
 细节见第 4 节对应小节。查历史时从这张表入手，比翻 git log 快。
@@ -319,6 +325,8 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 | 26 | 《福尔摩斯探案全集》长短题名均可能报「书名不一致」 | v0.71 | `6764d4e` | 来源把版式和整套数量附在不同位置，身份匹配误拒同 ISBN、同作者的整套书 | `acceptsMatchingSetInformation`、`setTitlesPreserveEditionAnchors` | [简介契约测试](PersonalLibrary/PersonalLibraryTests/AIIntroductionContractTests.swift) |
 | 27 | 《春天存留》已填日期与封面，简介报 JSON 结构错误 | v0.71 | `6764d4e` | 兼容接口可返回本轮未能检索的有效 JSON，原服务将非成功状态统一归为结构错误 | `bindsIntroductionSourcesToNativeSearch`、`explainsRejectedIntroductionToReader`、`scanShowsSavableFieldsAfterIntroductionFailure` | [服务与来源回归](PersonalLibrary/PersonalLibraryTests/AIEnrichmentServiceTests.swift) |
 | 28 | 手选封面时长按空白处误选站点图标 | v0.71 | `6764d4e` | 旧逻辑从命中元素的整个子树取首图，命中页面容器时也会取图 | `picksOnlyThePressedSearchImage`、`bingImageSearch` | [封面搜索回归](PersonalLibrary/PersonalLibraryTests/PersonalLibraryTests.swift) |
+| 29 | 另一载体精确命中 ISBN 后漏判本载体 | v0.72 | `v0.72` | 精确查询在载体筛选前结束兜底查找 | `mixedISBNFormatsFindRequestedEdition` | [ISBN 去重](PersonalLibrary/PersonalLibrary/Services/BookService.swift) |
+| 30 | 从传统切到组合后未补 AI 缺项 | v0.72 | `v0.72` | 传统与 AI 阶段共用候选门槛 | `combinedResumesAfterTraditional` | [批量策略](PersonalLibrary/PersonalLibrary/Services/Enrichment/EnrichmentPolicies.swift) |
 
 2026-09-26《南怀瑾的最后100天》补充截图后已复现上述两个来源误报；AI 成功空事实结果改为“已匹配，暂无可补全字段”。抓取的豆瓣页没有出版日期、页数和定价，Goodreads 结构化页数为 0；不把来源缺字段归咎于日期解析。随后通过手机内只读诊断复现并修复检索方向及来源绑定，两次真实调用均返回日期与人民币定价（见 6.16）；模型页数 376 与另一书店 356 的差异仍需实书核实。Open Library TLS 失败仍按可重试处理。
 

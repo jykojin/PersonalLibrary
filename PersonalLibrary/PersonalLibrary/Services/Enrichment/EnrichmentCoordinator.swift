@@ -52,7 +52,7 @@ struct EnrichmentCoordinator: BookEnriching, Sendable {
         var sourceReports: [MetadataSourceReport] = []
         var fieldSources: [EnrichmentField: String] = [:]
 
-        if mode == .full,
+        if mode.usesTraditionalSources,
            current.missingFields.contains(.authorDescription),
            let localAuthorDescription = await lookupLocalAuthorDescription(current.author)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !localAuthorDescription.isEmpty,
@@ -66,7 +66,7 @@ struct EnrichmentCoordinator: BookEnriching, Sendable {
             fieldSources[.authorDescription] = "本地书库"
         }
 
-        if mode == .full {
+        if mode.usesTraditionalSources {
             let metadata = await metadataLookup.lookup(
                 draft: current,
                 missingFields: current.missingFields.subtracting([.aiIntroduction])

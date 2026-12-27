@@ -143,7 +143,7 @@ struct AISettingsView: View {
                 Text("AI 补全和微信读书自动生成 AI简介会调用所选平台并消耗 token。发送的资料包括书名、作者和已有图书简介。评分、备注和微信读书划线均不随请求发送。\(AIResearchSourceValidator.verificationDisclaimer)")
             }
         }
-        .navigationTitle("AI 智能补全")
+        .navigationTitle("AI智能补全设置")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
             connectionTestTask?.cancel()

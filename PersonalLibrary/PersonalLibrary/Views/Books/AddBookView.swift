@@ -8,14 +8,15 @@ struct AddBookView: View {
 
     @Query(sort: \Bookshelf.sortOrder) private var bookshelves: [Bookshelf]
 
+    @AppStorage(EnrichmentPreference.storageKey) private var preference = EnrichmentPreference.combined
+
     // ISBN 扫描
     @State private var form = AddBookISBNForm()
     @State private var isbnLookupTask: Task<Void, Never>?
     @State private var saveState = AddBookSaveState()
     @State private var scannedISBN: String?
     @State private var showingScanner = false
-    @State private var duplicateBook: Book?
-    @State private var showDuplicateAlert = false
+    var onDuplicate: (Book) -> Void = { _ in }
     /// 同 ISBN 已有其它载体版本时的温和提示（不拦截添加）
     @State private var otherEditionHint: String?
 
@@ -97,7 +98,7 @@ struct AddBookView: View {
                 } header: {
                     Text("扫描 / 输入 ISBN")
                 } footer: {
-                    if aiAvailability.isAvailable {
+                    if preference != .traditional && aiAvailability.isAvailable {
                         Text("扫码后先查书目和封面，再自动用 AI 补书目和简介，会消耗所选平台的 Token。")
                     }
                 }
@@ -273,13 +274,7 @@ struct AddBookView: View {
             .onAppear {
                 aiAvailability.refresh()
             }
-            .alert("ISBN 重复", isPresented: $showDuplicateAlert) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                if let book = duplicateBook {
-                    Text("该 ISBN 对应的书籍「\(book.title)」已存在于您的藏书中。")
-                }
-            }
+
         }
     }
 
@@ -306,8 +301,7 @@ struct AddBookView: View {
         // 不能让已有的电子书拦住纸质书的添加。
         let existing = ISBNDuplicateChecker.findExisting(isbn: requestedISBN, bookType: form.fields.bookType, in: modelContext)
         if let existing {
-            duplicateBook = existing
-            showDuplicateAlert = true
+            openExisting(existing)
             return
         }
 
@@ -324,7 +318,7 @@ struct AddBookView: View {
             fetch: { try await lookupService.lookup(isbn: $0) },
             download: { await CoverFetchService.shared.downloadWithReferer(urlStr: $0) },
             localAuthorDescription: findLocalAuthorDescription,
-            afterScan: scanned && aiAvailability.isAvailable ? {
+            afterScan: scanned && preference != .traditional && aiAvailability.isAvailable ? {
                 if aiAvailability.isAvailable {
                     startSmartFill(mode: .aiOnly, scannedCover: form.hasAutomaticCover && form.fields.coverImageData != nil)
                 }
@@ -360,7 +354,7 @@ struct AddBookView: View {
         guard isCurrent(), !Task.isCancelled else { return }
 
         let (outcome, initialCover) = await EnrichmentBackgroundExecution().run(
-            named: mode == .full ? "智能补全书籍信息" : "AI智能补全"
+            named: "智能补全"
         ) {
             async let cover = form.fetchMissingCover(mode: mode)
             let coordinator = EnrichmentCoordinator.live(
@@ -449,7 +443,20 @@ struct AddBookView: View {
 
     // MARK: - Save
 
+    private func openExisting(_ book: Book) {
+        smartFillTask?.cancel()
+        smartFillID = nil
+        onDuplicate(book)
+        dismiss()
+    }
+
     private func saveBook() {
+        if let existing = ISBNDuplicateChecker.findExisting(
+            isbn: form.fields.isbn, bookType: form.fields.bookType, in: modelContext
+        ) {
+            openExisting(existing)
+            return
+        }
         isbnLookupTask?.cancel()
         form.invalidate()
         // 在主线程收集值类型字段 + 关系标识（关系对象属于主 context，不能跨 context 传递）。

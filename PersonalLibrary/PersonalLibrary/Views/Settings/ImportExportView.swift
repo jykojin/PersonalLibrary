@@ -5,6 +5,8 @@ import SwiftData
 struct ImportExportView: View {
     @Environment(\.modelContext) private var modelContext
 
+    @AppStorage(EnrichmentPreference.storageKey) private var preference = EnrichmentPreference.combined
+
     // 存储设置
     @State private var storageLocation: StorageLocation = StorageManager.shared.currentLocation
     @State private var showingStorageChangeAlert = false
@@ -44,8 +46,13 @@ struct ImportExportView: View {
             }
 
             Section {
+                Picker("智能数据补全方式", selection: $preference) {
+                    ForEach(EnrichmentPreference.allCases, id: \.self) { method in
+                        Text(method.title).tag(method)
+                    }
+                }
                 NavigationLink(destination: AISettingsView()) {
-                    Label("AI 智能补全", systemImage: "sparkles")
+                    Label("AI智能补全设置", systemImage: "sparkles")
                 }
             } header: {
                 Text("智能服务")

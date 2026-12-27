@@ -4920,6 +4920,17 @@ struct ISBNDuplicateCrossTypeTests {
     /// 真实案例：《惊呆了！哲学这么好》ISBN 9787544291538 已有电子书（微信读书导入）
     private let isbn = "9787544291538"
 
+    @Test("不同载体混用 ISBN 写法仍能找到指定版本")
+    @MainActor
+    func mixedISBNFormatsFindRequestedEdition() throws {
+        let context = try makeContext()
+        let paper = Book(title: "纸书", author: "作者", isbn: "978-7-5442-9153-8", bookType: .paper)
+        context.insert(paper)
+        context.insert(Book(title: "电子书", author: "作者", isbn: isbn, bookType: .ebook))
+        try context.save()
+        #expect(ISBNDuplicateChecker.findExisting(isbn: isbn, bookType: .paper, in: context) == paper)
+    }
+
     @Test("已有电子书时，扫纸质书不算重复（可以添加）")
     @MainActor
     func paperNotBlockedByExistingEbook() throws {

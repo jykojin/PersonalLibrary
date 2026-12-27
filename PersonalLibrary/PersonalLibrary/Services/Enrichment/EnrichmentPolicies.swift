@@ -17,21 +17,22 @@ enum EnrichmentTaskLifecyclePolicy {
 }
 
 enum EnrichmentBatchPolicy {
-    static func isCandidate(_ book: Book, mode: EnrichmentMode) -> Bool {
-        guard !book.isArchived else { return false }
-        switch mode {
-        case .full:
-            return book.bookType == .paper
-                && book.needsEnrichment
-                && book.lastEnrichmentDate == nil
-        case .aiOnly, .aiBibliographyOnly, .aiIntroductionOnly:
-            return book.lastAIEnrichmentDate == nil
-                && !mode.aiTargets(in: BookDraft(book: book).missingFields).isEmpty
-        }
+    static func isCandidate(_ book: Book, bookType: BookType, mode: EnrichmentMode) -> Bool {
+        pendingMode(for: book, bookType: bookType, requested: mode) != nil
+    }
+
+    static func pendingMode(for book: Book, bookType: BookType, requested mode: EnrichmentMode) -> EnrichmentMode? {
+        guard !book.isArchived, book.bookType == bookType else { return nil }
+        let needsMetadata = mode.usesTraditionalSources && book.lastEnrichmentDate == nil && book.needsEnrichment
+        let needsAI = book.lastAIEnrichmentDate == nil
+            && !mode.aiTargets(in: BookDraft(book: book).missingFields).isEmpty
+        if needsMetadata { return needsAI ? .full : .traditionalOnly }
+        guard needsAI else { return nil }
+        return mode == .full ? .aiOnly : mode
     }
 
     static func interBookDelaySeconds(for mode: EnrichmentMode) -> UInt64 {
-        mode == .full ? 2 : 0
+        mode.usesTraditionalSources ? 2 : 0
     }
 
     static func shouldShowAISettingsLink(isAIAvailable: Bool) -> Bool {
@@ -82,7 +83,7 @@ struct EnrichmentManualCommitMarkers: Equatable, Sendable {
         self = forDraft(original ?? outcome.originalDraft)
         identity = outcome.draft.identity
         guard outcome.termination == .completed else { return }
-        if mode == .full,
+        if mode.usesTraditionalSources,
            MetadataEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome) {
             shouldRecordMetadataCompletion = true
         }
@@ -103,7 +104,7 @@ enum EnrichmentBatchCommit {
         outcome.apply(to: book)
 
         guard outcome.termination == .completed else { return }
-        if mode == .full,
+        if mode.usesTraditionalSources,
            MetadataEnrichmentAttemptPolicy.shouldRecordCompletion(for: outcome) {
             book.lastEnrichmentDate = completedAt
         }
@@ -122,14 +123,15 @@ struct EnrichmentBookSnapshot: Equatable, Sendable {
 enum EnrichmentBookPersistence {
     static func eligibleBatchSnapshot(
         for id: PersistentIdentifier,
+        bookType: BookType,
         mode: EnrichmentMode,
         in container: ModelContainer
-    ) throws -> EnrichmentBookSnapshot? {
+    ) throws -> (draft: BookDraft, mode: EnrichmentMode)? {
         guard let book = try activeBook(for: id, in: ModelContext(container)),
-              EnrichmentBatchPolicy.isCandidate(book, mode: mode) else {
+              let pending = EnrichmentBatchPolicy.pendingMode(for: book, bookType: bookType, requested: mode) else {
             return nil
         }
-        return snapshot(of: book)
+        return (BookDraft(book: book), pending)
     }
 
     static func activeSnapshot(
@@ -143,12 +145,13 @@ enum EnrichmentBookPersistence {
     static func commitBatch(
         _ outcome: EnrichmentOutcome,
         to id: PersistentIdentifier,
+        bookType: BookType,
         mode: EnrichmentMode,
         in container: ModelContainer,
         completedAt: Date = Date()
     ) throws -> EnrichmentOutcome? {
         let context = ModelContext(container)
-        guard let book = try activeBook(for: id, in: context) else {
+        guard let book = try activeBook(for: id, in: context), book.bookType == bookType else {
             return nil
         }
 

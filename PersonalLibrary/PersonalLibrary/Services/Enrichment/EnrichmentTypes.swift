@@ -49,14 +49,40 @@ struct EnrichmentRejectionDetail: Equatable, Identifiable, Sendable {
     var fieldName: String { field.displayName }
 }
 
+enum EnrichmentPreference: String, CaseIterable {
+    case traditional, ai, combined
+
+    static let storageKey = "bookEnrichmentPreference"
+
+    func mode(aiScope: EnrichmentMode = .aiOnly) -> EnrichmentMode {
+        switch self {
+        case .traditional: return .traditionalOnly
+        case .ai: return aiScope
+        case .combined: return .full
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .traditional: return "传统搜索补全"
+        case .ai: return "AI智能补全"
+        case .combined: return "先传统再AI"
+        }
+    }
+}
+
 enum EnrichmentMode: Hashable, Sendable {
     case full
+    case traditionalOnly
     case aiOnly
     case aiBibliographyOnly
     case aiIntroductionOnly
 
+    var usesTraditionalSources: Bool { self == .full || self == .traditionalOnly }
+
     func aiTargets(in missingFields: Set<EnrichmentField>) -> Set<EnrichmentField> {
         switch self {
+        case .traditionalOnly: return []
         case .full, .aiOnly: return missingFields
         case .aiBibliographyOnly: return missingFields.subtracting([.aiIntroduction])
         case .aiIntroductionOnly: return missingFields.intersection([.aiIntroduction])

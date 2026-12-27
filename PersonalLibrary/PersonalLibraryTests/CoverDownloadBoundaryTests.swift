@@ -285,13 +285,13 @@ struct CatalogCoverIdentityTests {
         defer { blockers.forEach { $0.cancel() } }
         let request = Task {
             if queued {
-                for _ in 0..<100 where await transport.started < 3 { try? await Task.sleep(for: .milliseconds(10)) }
+                for _ in 0..<1000 where await transport.started < 3 { try? await Task.sleep(for: .milliseconds(10)) }
             }
             return await service.lookupCover(coverImageURL: nil, isbn: nil, doubanURL: "https://book.douban.com/subject/41/",
                                              title: "Atlas", author: "Chen")
         }
         let expectedStarts = queued ? 3 : 1
-        for _ in 0..<100 where await transport.started < expectedStarts { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<1000 where await transport.started < expectedStarts { try await Task.sleep(for: .milliseconds(10)) }
         try #require(await transport.started == expectedStarts)
         try await Task.sleep(for: .milliseconds(50))
         let stop = ContinuousClock.now
@@ -324,7 +324,8 @@ private actor SlowCatalogTransport: AIPinnedHTTPTransport {
     func data(for request: URLRequest, connectingTo address: String, serverName: String,
               port: UInt16, maximumResponseBytes: Int) async throws -> (Data, HTTPURLResponse) {
         started += 1
-        try await Task.sleep(for: .seconds(3))
+        // 保持请求挂起，直到测试明确取消；不与真机并行测试争抢超时时间。
+        try await Task.sleep(for: .seconds(60))
         throw URLError(.timedOut)
     }
 }
