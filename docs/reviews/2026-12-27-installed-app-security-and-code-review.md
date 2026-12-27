@@ -76,4 +76,4 @@
 
 最终发布源码在 iOS 26.5 模拟器运行 757 项单元及集成测试、5 项 UI 测试，762 项全部通过，零失败、零跳过。配套离线工具 pytest 69 项全部通过，Ruff 检查通过。Xcode Analyze 为零分析器警告；构建另有 4 条编译警告。
 
-真机覆盖安装后，设备返回应用版本 `0.70 (1)`，Bundle ID 与原安装相同。
+iPhone 18 Pro 从 `0.69 (1)` 覆盖安装到 `0.70 (1)`。解锁后已启动「私人图书馆」并确认应用进程运行。2026-12-27 已核对远端标签 `v0.70` 指向安装版本对应的提交 `ca6ffb6`。 [发布提交](https://github.com/jykojin/PersonalLibrary/commit/ca6ffb685cbbbac39852e8fdd1a6bdfce46bc59b)

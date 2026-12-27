@@ -6,6 +6,33 @@
 
 ---
 
+## 当前交接
+
+截至 2026-12-27，手机上运行的版本是 **v0.70（构建 1）**。对应源码为 `ca6ffb6`，已推送到 `main` 和 `feat/ai-book-intro-regeneration`。后续比对真机行为可从标签检出当时的源码。 [v0.70 源码](https://github.com/jykojin/PersonalLibrary/tree/v0.70)
+
+| 事项 | 已核实的情况与接手入口 |
+| --- | --- |
+| 安全与代码审查 | 5 项安全问题、11 项功能问题均已修复。报告末尾把每项旧行为、修复和对应的回归测试列在一起。 [逐项修复与回归](docs/reviews/2026-12-27-installed-app-security-and-code-review.md#v070-修复与回归) |
+| 发布验证 | iOS 26.5 模拟器通过 757 项单元与集成测试、5 项 UI 测试，零失败、零跳过。Python 工具 69 项通过。iPhone 18 Pro 从 0.69 覆盖安装，解锁后已启动并确认进程运行。GitHub Actions 的 CI 工作流当日为手动停用，本次测试结果来自本机。 |
+| AI 补全 | 百炼北京的 `qwen4-max` 已用真实请求验证。录入时可选「仅补书目」，需要时再生成简介。「查询详情」按实际采用的字段列出可打开的来源。配置入口为「更多 → AI 智能补全」。 |
+| 用户画像 | 暂停在设计阶段。草案拟在「统计」里按收藏、正在读、读完、高评分四种范围离线分析书的题材和特点，每项可下钻到计入的书。恢复时可从草案末尾的合成验收案例入手。 [用户画像设计草案](docs/superpowers/specs/2026-12-23-reader-profile-design.md) |
+
+**30 本书的百炼实测**与上表的发布回归分别统计。首轮运行了全部 30 本，修复书目回复格式后重跑其中 28 本有书目缺项的书。格式拒绝从 22 本降至 0 本，取得新书目字段的从 4 本增至 19 本，书目阶段每本中位用时从 8.1 秒降至 4.4 秒。简介沿用首轮结果，16 本需要生成，14 本成功，中位 34.0 秒。合并两阶段后，29 本有缺项的书中，24 本至少补入一项，另 1 本原已齐全。
+
+### 新书从录入到补全
+
+| 用户操作 | v0.70 的实际行为 |
+| --- | --- |
+| 手填书名、作者或 ISBN | 输入本身只改变表单。有书名或 ISBN 即可手动启动补全。 |
+| 扫条码，或手输 ISBN 后点「查询书籍信息」 | 扫码会自动开始 ISBN 查询。依次查豆瓣、当当、Open Library、Google Books、Goodreads，取第一条能核对 ISBN 的记录。即使这条只含书名和作者也会结束。添加页尝试下载这条记录提供的封面，下载失败后仍可继续录入。 [ISBN 查询](PersonalLibrary/PersonalLibrary/Services/ISBNLookupService.swift) · [表单取图与合并](PersonalLibrary/PersonalLibrary/Views/Books/AddBookISBNForm.swift) |
+| 点「智能补全书籍信息」 | 先尝试复用同作者的本地简介，再按豆瓣、当当、Goodreads、Open Library 的顺序逐站查剩余字段。有可用 AI 配置且仍有缺项时，继续用 AI 核实书目或生成简介。 [补全协调器](PersonalLibrary/PersonalLibrary/Services/Enrichment/EnrichmentCoordinator.swift) |
+| 点「AI 智能补全」 | 直接调用配置好的模型。默认「书目和简介」先核实缺失书目，必要时补查出版资料，再生成缺失的 AI 简介。也可选「仅补书目」或「仅生成简介」。采用的字段先填回表单，简介校验失败时仍可保存其他已采用的字段。 [范围及结果提示](PersonalLibrary/PersonalLibrary/Views/Components/EnrichmentFormSection.swift) |
+| 点「保存」 | 新增页要求书名和作者已有值，写库成功后关闭。保存本身不发起书目补全。此时若 ISBN 查询或它的封面下载仍在进行，保存会取消该任务。手动智能补全运行期间则会禁用保存。 [新增页](PersonalLibrary/PersonalLibrary/Views/Books/AddBookView.swift) |
+
+**入库后补资料。** 打开详情，点右上角铅笔，在「书目信息补全」里选择入口。只需出版资料时可选「仅补书目」。完成后查看已填字段及「查询详情」，再点「保存」。有微信关联的记录在完整补全时还会先核对当前连接，再读取微信资料。 [编辑页](PersonalLibrary/PersonalLibrary/Views/Books/EditBookView.swift)
+
+**入库后补封面。** 封面走单独的下载流程。列表或详情缺图时，可以尝试已有封面地址、豆瓣条目、按书名和作者搜索豆瓣、按 ISBN 查 Open Library。来源仍无可用图片时会显示占位图，也可在编辑页手动搜索或选择照片。AI 的书目和简介结果均不包含封面。 [封面来源顺序](PersonalLibrary/PersonalLibrary/Services/CoverFetchService.swift)
+
 ## 1. 项目定位与核心需求
 
 iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+，UI 全中文。
@@ -14,7 +41,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 - **录入省事**：扫码 ISBN / 手动 / Excel 批量导入 / **从微信读书同步**。
 - **信息齐全**：统一按豆瓣 → 当当 → Goodreads → Open Library 补全空缺事实字段，再由可选的联网 AI 核实剩余空值并生成「AI简介」；Open Library 不提供图书简介或作者简介。
 - **微信读书深度集成**：同步书架、阅读进度/时长、状态、**划线/笔记**，并能**增量**同步（少请求、少发热）。
-- **数据自主**：本地 SwiftData（可选 iCloud/CloudKit），支持导出（TSV/XLSX）和整库备份/恢复。
+- **数据自主**：本地 SwiftData（可选 iCloud/CloudKit），支持 XLSX 书单导入导出和整库备份恢复。
 - **流畅**：大书库（数千本）下列表滚动、详情打开、输入都不能卡。
 
 ---
@@ -32,7 +59,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 | 出版日期规范化 | `PublicationDateParser`, `ExcelImportExportService`, `PublicationDateMigration` | 补全、表单和 Excel 共用 UTC 公历解析；支持常见中英文/分隔符格式，启动时幂等修复可确定还原的旧 Excel 异常非空日期 |
 | 封面抓取 | `CoverFetchService`, `CoverImageProcessor` | 豆瓣/OpenLibrary 多源；限流；**统一压缩略图**(见踩坑) |
 | 微信读书同步 | `WeReadDataSource`(协议) + `WeReadSkillProvider`(Skill) + `WeReadService`(Web) + `WeReadSyncService`(编排) | 双模式；增量同步；同步历史；自动同步 |
-| 导入导出/备份 | `ExcelImportExportService`, `BackupService`, `Views/Settings/*` | XLSX 导入(CoreXLSX)、TSV 导出；整库备份到 iCloud Drive + 恢复 |
+| 导入导出/备份 | `ExcelImportExportService`, `BackupService`, `Views/Settings/*` | XLSX 书单导入导出，超出可回导上限时提示使用整库备份。整库快照含本地封面，经校验后在下次启动恢复 |
 | 存储 | `StorageManager`, `Models/*` | SwiftData 容器(本地/iCloud)；一次性数据迁移 |
 | 日志/诊断 | `AppLogger`, `FileLogger`, `SystemMetrics`, `LogViewerView` | 统一日志 + 轮转 + 运行时开关(verbose/normal/off) + 导出 |
 | 认证 | `WeChatAuthManager`, `AuthService`, `KeychainService` | 微信 OAuth；凭证存 Keychain |
@@ -91,7 +118,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 - 批量补全保持顺序执行；普通网页补全保留 2s 间隔以控制来源站点 QPS，AI 调用本身耗时较长，不再额外固定 sleep（429 仍按 `Retry-After` 或退避策略处理）。
 - **AI 凭证**：API Key 只进 Keychain，不写 UserDefaults、日志、测试 fixture 或仓库；配置页重新打开也不回显明文。
 - **AI Endpoint**：只允许无 credentials/敏感查询凭据/fragment 的公网 HTTPS；查询参数仅放行 `api-version`，其余一律拒绝，避免未知凭据明文进入 UserDefaults。生产请求前解析 DNS，阻断本机、私网、链路本地、保留地址、数值 IP、IPv4-mapped IPv6 和跨主机重定向。响应使用最多 2 MB 的有界内存分块缓冲，超限立即取消并在解码前拒绝。事实字段必须逐字段带非 Endpoint 自身来源，未通过身份/类型/来源验证的一律不写入。
-- **AI 连接测试**：百炼官方 Endpoint 使用 `forced_search` + 输入 token 注入阈值 + 外部来源 URL 验证搜索能力，不再要求模型读取 drand API；自定义 Endpoint 不得复用此简化探针。整个测试有 30 秒硬截止，并区分 Endpoint、认证、模型和联网证据错误。
+- **AI 连接测试**按平台和模型选择探针。百炼北京的 `qwen4-max` 使用原生多模态生成接口，并在平台返回的 `search_info.search_results` 中检查有效外部 URL。显示「模型未返回可验证的联网检索证据」时，可先核对模型 ID 和北京 Endpoint，再重测。其他兼容端点沿用各自的验证逻辑。 [连接测试实现](PersonalLibrary/PersonalLibrary/Services/Enrichment/AICompletionClient.swift)
 - **AI 输入预算**：事实字段按类型同时限制显示字符、Unicode scalar 和 UTF-8 字节；Prompt 用明确的不可信数据边界包裹书籍内容，最终 HTTP 请求体限制为 256 KB，避免异常存量数据无限放大请求或被当作系统指令。
 - **AI简介**：必须基于联网调研来源，建议目标为 1000–1100 个非空白字符，安全上限为 3000 字；结构完整、来源有效的精炼正文不会因低于目标字数被拒绝。正文须无 Markdown/模板/截断，且不得与已有简介连续重合 40 字。综合情况、主题与写法、阅读体验、推荐与延伸是写作方向而非逐项必填内容；对比或扩展阅读可自然写入正文，不要求 `comparison_books` 等独立结构化元数据，也不因其缺失或残缺拒绝整篇简介。验证失败最多携原因重试一次，仍失败则留空。
 - **AI 截断恢复**：事实检索关闭深度思考，按 4096 → 8192 输出 token 扩容，两次尝试共享同一个 60 秒阶段 deadline，第二次只获得剩余预算；AI简介保持深度思考，百炼使用 `thinking_budget=4096` 与 `max_completion_tokens=12288 → 16384`。客户端读取 `finish_reason`，截断内容绝不写入；`NSURLError -1005` 自动重试一次。简介提示词仍以 1000–1100 字为建议目标，验证只拒绝超过 3000 字的异常长文。
@@ -244,7 +271,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 | 20 | 事实检索返回《不绝文脉：芝大中华文明课》被拒，界面只显示 `验证拒绝: identityMismatch` | v0.69 | `de62bd5` | 事实检索沿用精确书名，AI简介却已接受 ISBN 锚定的冒号副标题；错误以 `String(describing:)` 显示枚举名。改为事实检索在 ISBN 等价且已知作者一致时接受冒号副标题；提示指出具体差异项及两侧取值，并按字段标注"未采用" | `retrievalAcceptsColonSubtitleAnchoredByISBN`、`identityMismatchDescribesTheDifferingField`、`factIdentityMismatchIsRecordedOnRequestedFields` | 规格第 28 节 |
 | 21 | 微信读书每次回到前台都重跑全量同步 + AI补全（单份日志 49 次） | v0.69 | `de62bd5` | App 退后台时 AI 请求被断开（`NWError` POSIX 57/53），旧分类把未识别的 `NWError` 当致命失败 → 写 `result.error` → `lastSyncDate` 只在无 error 时更新 → 同步时间停在 10-08。改为 `NWError`（TLS 除外）可重试；AI 中止改记 `aiStopReason`，不阻止记录同步时间 | `networkDropIsRetryable`、`tlsFailureStaysFatal`、`syncCompletionIgnoresAIStopReason` | 规格第 28 节 |
 | 22 | 全量测试偶发失败（非用户可见） | v0.69 | `de62bd5` | `publicationFollowUpDeadlinePreservesFirstFacts` 只给 100ms 事实预算，全量并行负载下首轮即超时（原代码复现 2/2）；放宽为 1s、延迟客户端 10s，语义不变 | 该测试本身 | — |
-| 23 | 真机版安全与代码审查的 5 项安全问题和 11 项功能问题 | v0.70 | `v0.70` | 跨异步等待的书目身份、连接、下载、持久化和数据交接边界缺少校验 | 表单、批量、微信、启动、备份与 Excel 集成回归和 Skill 密钥 UI 测试 | [逐项审查与修复记录](docs/reviews/2026-12-27-installed-app-security-and-code-review.md) |
+| 23 | 真机版安全与代码审查的 5 项安全问题和 11 项功能问题 | v0.70 | `ca6ffb6` | 跨异步等待的书目身份、连接、下载、持久化和数据交接边界缺少校验 | 表单、批量、微信、启动、备份与 Excel 集成回归和 Skill 密钥 UI 测试 | [逐项审查与修复记录](docs/reviews/2026-12-27-installed-app-security-and-code-review.md) |
 
 2026-09-26《南怀瑾的最后100天》补充截图后已复现上述两个来源误报；AI 成功空事实结果改为“已匹配，暂无可补全字段”。抓取的豆瓣页没有出版日期、页数和定价，Goodreads 结构化页数为 0；不把来源缺字段归咎于日期解析。随后通过手机内只读诊断复现并修复检索方向及来源绑定，两次真实调用均返回日期与人民币定价（见 6.16）；模型页数 376 与另一书店 356 的差异仍需实书核实。Open Library TLS 失败仍按可重试处理。
 
@@ -358,13 +385,13 @@ SwiftUI 只让最后一个（AI介绍）生效。第三个 importer 是 v0.65 �
 - [ ] **AI 致命失败时是否继续同步其余书的划线**（2026-11-01 待决策）：现为整轮中止（测试 `AI 致命失败完成当前书划线后中止后续微信同步` 锁定该设计）。同步循环修复后，若 API Key 失效，后续书要等 12 小时下一次同步；可选方案是致命失败后只跳过 AI、继续同步。
 - [ ] **书名带宣传语的书仍身份不匹配**：如《杜甫的红衣（全网活人感历史小说的神来之作）》（微信平台书、无 ISBN）。需先在该书上跑一次 AI智能补全，从日志的具体差异提示确认 AI 返回的书名再设计；注意不能把「（上）」「（第二卷）」之类分卷标注当成宣传语。
 - [ ] **同步循环修复的真机复现**：单元测试已覆盖；真机上可手动同步、在 AI 阶段锁屏 10–20 秒，检查日志为可重试失败且 `weread_last_sync_date` 更新。
-- [ ] **ISBN 四个来源都查不到时的引导**（如 9787520228008）：AI 事实检索问题不含 ISBN，书名为空时无法按 ISBN 检索；已有改进方案未实施。
-- [ ] **GitHub 账单未处理** → CI 仍处 `disabled_manually`。修好账单后 `gh workflow enable CI && gh workflow run CI` 验证。
+- [x] **仅填 ISBN 的 AI 补全已接入。** v0.70 的表单与服务回归覆盖了无书名时按 ISBN 查到同版本、填入有据字段的路径。具体 ISBN 可查到哪些字段仍取决于来源。 [回归用例](PersonalLibrary/PersonalLibraryTests/AIEnrichmentServiceTests.swift)
+- [ ] **恢复远端 CI。** 2026-12-27 核对工作流状态为 `disabled_manually`。历史账单情况见本节的工程记录。重新启用后还需用一次运行确认结果。
 - [ ] **重复数据未清理**：v0.60–v0.62 期间手动扫码添加的书可能有重复（已知《我已经没有烦恼了》）。⚠️ **不要按 ISBN 批量清理** —— 套书各卷共用 ISBN（张居正第二/三/四卷、曾国藩 1/2/3、余罪单册与全集），必须连书名一起比。建议手工删。
 - [x] ~~344 本待重抓简介~~ **已完成（2026-08-15）**：v0.66 装机后跑过 数据维护 → 批量补全，用户确认简介已变为完整正文，`(展开全部)` 残留消失。若之后又出现该标记，说明豆瓣页面结构变了，按 9.2 的判据重查。
 - [x] 已移除随包的私人简介目录及启动回填。已有简介可通过「更多 → 数据备份 → 导入 AI简介」手动回填。
 - [ ] **旧表头兜底何时可以去掉**：`ExcelImportExportService.legacyIntroHeaders`（「AI介绍」「书籍介绍」）只为读取历史导出文件而存在，等确认不再需要导入历史文件即可删。
-- [ ] `PersonalLibraryUITests` 现有 3 个测试（启动 smoke、添加书流程、v0.67 的文件选择器回归）。「归档范围 + 输入文字」这类交互仍未覆盖，要长期防护还得补。
+- [ ] UI 回归尚缺「归档范围 + 输入文字」的组合。现有用例覆盖启动、添加书、文件选择器、本机存储提示和微信 Skill 密钥输入。 [UI 测试](PersonalLibrary/PersonalLibraryUITests/PersonalLibraryUITests.swift)
 
 ### 本轮沉淀的排查手法（可复用）
 
@@ -451,7 +478,7 @@ SwiftUI 只让最后一个（AI介绍）生效。第三个 importer 是 v0.65 �
 `export-batches --only-empty` 重新切批。重新切批后批次号会重排，
 旧的 `text/batch_NNN.txt` 会和新的 `in/batch_NNN.json` 对不上 —— 先把旧稿件挪走备份。
 
-## 当当接入（开发中，2026-11-23）
+## 当当接入记录（2026-11-23 起，随 v0.70 发布）
 
 用户要求增加当当作为扫码与普通补全来源。普通顺序为豆瓣 → 当当 → Goodreads → Open Library；扫码顺序为豆瓣 → 当当 → Open Library → Google Books → Goodreads。复用 `DangdangLookupService` 和 `HTTPDataClient`，不增加 Book 字段。优先自营，第三方定价不自动采用；在优先证据级内检测候选出版日期/页数冲突并留空（有自营则只比较自营，否则比较第三方）。真实候选提取来源侧 ISBN，移动页字段缺失时允许从原页题名核实号码，不拿请求 ISBN 自证。默认1970-01-01日期和1页不写入。需求、验证约束见 `docs/superpowers/specs/2026-11-23-dangdang-source-design.md`。
 
