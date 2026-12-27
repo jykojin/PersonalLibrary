@@ -813,3 +813,18 @@ xcodebuild -scheme PersonalLibrary \
 - 交付构建已移除 `TemporaryPublicationProbe` 及全部诊断启动分支，源码比较与二进制字符串检查通过。未卸载 App、未清书库或 Keychain、未修改用户 endpoint/模型/密钥，未新增版本号、提交或推送。真机两次只读事实补全验证见 6.16，用户仍可在正常编辑界面重新执行 AI 补全并保存。
 - 本轮独立安全审核已完成并正式封存，覆盖 7/7 改动文件及后续测试补丁，0 个漏洞、0 个待定项。报告：`/private/tmp/PersonalLibrary-NanLiveRepair.YAxlOA/security/report.md`，另有封存 canonical JSON 与 SARIF。该审核只针对本轮增量；此前另一份旧报告的路径封存问题不冒充在本轮被修复。Token 用量不可测；Daybreak 权限检查为 `unknown`，不影响本地审核。
 - 最终构建：`/tmp/PersonalLibrary-DeviceDerivedData/Build/Products/Debug-iphoneos/PersonalLibrary.app`；测试、覆盖率、无线安装与启动日志均位于 `/tmp/PersonalLibrary-NanLiveRepair.YAxlOA/`。页数 376/356 的跨来源差异仍按研究记录披露，未宣称实书核验完成。
+
+### 9. v0.71 扫码与 AI 简介回归（2026-12-27）
+
+| 场景 | 旧版失败的断言 | 修复后的验收条件与回归入口 |
+| --- | --- | --- |
+| 《春天存留》，ISBN `9787575314237` | 兼容接口返回语法有效的 `status: error`，表示模型本次无法联网，旧版显示为 JSON 字段错误；使用原生检索后，正文中相邻的 `[ref_3][ref_5]` 又触发了 Markdown 检查。 | 支持原生检索的百炼 Qwen4 Max 配置按书名、作者和 ISBN 请求简介。来源须能映射到本次搜索的网页。只移除已核实且在简介来源中列出的引用。来源不足、模型报告联网不可用和回复不完整有各自的提示，内容失败最多重试一次。[平台请求回放](../../../PersonalLibrary/PersonalLibraryTests/AICompletionClientTests.swift) · [服务与引用回归](../../../PersonalLibrary/PersonalLibraryTests/AIEnrichmentServiceTests.swift) |
+| 《福尔摩斯探案全集》，ISBN `9787559892973` | 对库内长、短题名分别重放同版候选“文库本福尔摩斯探案全集（全九种）”和“福尔摩斯探案全集（文库本，全九种）”，旧版均报书名不一致。 | 同 ISBN、同作者的两种套书题名通过身份及首段校验。不同册数、全集与单卷、不同作品或作者的反例仍会被拒绝。[简介合同](../../../PersonalLibrary/PersonalLibraryTests/AIIntroductionContractTests.swift) · [书目身份](../../../PersonalLibrary/PersonalLibraryTests/AIEnrichmentContractTests.swift) |
+| 扫码后只有部分资料可用 | 手机表单已填出版日期和封面，却只突出“部分补全”和模型技术错误。 | 表单直接列出已填字段，说明可保存，技术原因可展开查看。点「仅重试简介」调用简介模式。扫码查书、取图并接续 AI 的顺序和手动保存已有资料均有回归。[扫码入口](../../../PersonalLibrary/PersonalLibraryTests/AddBookISBNLookupTests.swift) · [表单结果](../../../PersonalLibrary/PersonalLibraryTests/EnrichmentEntryIntegrationTests.swift) |
+| 在内置浏览器长按选封面 | 旧测试依赖 Bing 返回私有 HTML 字段 `murl`。在含站点图标与封面的固定网页上重放实际长按逻辑，又发现点空白处会选中页面首张图标。 | 线上测试打开 App 实际生成的 Bing 搜索链接，核对响应文档、路径和查询词。离线 WKWebView 测试分别按封面、图片链接内留白和页面空白，只有前两处能选到目标封面。[搜索入口和选图回归](../../../PersonalLibrary/PersonalLibraryTests/PersonalLibraryTests.swift) |
+
+手机日志确认《春天存留》书目核实通过，而两次简介校验失败，全程 29.9 秒。模型报告无法联网的原文来自随后使用同一条书目的真实百炼复测，手机当时的日志已脱敏。最终代码重新联网生成《春天存留》和使用原始长书名的《文库本福尔摩斯探案全集》，分别在首次请求用时 19.8 秒、30.6 秒通过校验，采用 3 个和 4 个来源。实测在模拟器中完成，手机原书记录未写入测试生成的简介。
+
+`AICompletionClientTests.retriesSpringIntroductionAfterUnavailableSearch()` 可离线重跑“首次无法联网、再次检索成功”的情形。两轮都返回同一个引用编号，分别指向不同网页。测试通过实际 HTTP 客户端和补全服务，要求两次请求均走原生检索，最终只列第二轮的网页，保留输入的书目资料，并清除首轮的失败提示。独立检出 `v0.70` 运行同一用例时，旧客户端向兼容接口发出请求，无法采用原生回放。v0.71 的客户端测试套件 43 项全部通过。[长期回归用例](../../../PersonalLibrary/PersonalLibraryTests/AICompletionClientTests.swift)
+
+v0.71 发布回归在 Xcode 27.3、iOS 26.5 模拟器上运行。798 项单元与集成测试、5 项 UI 测试全部通过，零失败、零跳过。Python 工具测试 69 项通过，Ruff 检查通过。真机 Release 构建通过签名校验，包内版本为 0.71（构建 1）。GitHub Actions 的 CI 工作流当日处于手动停用状态，上述结果来自本机。[实现与回归提交](https://github.com/jykojin/PersonalLibrary/commit/6764d4e9cf4673c6c9310a6959204f479c8e087c)
