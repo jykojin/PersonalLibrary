@@ -33,13 +33,12 @@ struct BookListView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \Book.addedDate, order: .reverse) private var books: [Book]
     @Query(sort: \Bookshelf.name) private var bookshelves: [Bookshelf]
-    @Query private var allTags: [Tag]
     @State private var pendingDuplicate: Book?
     @State private var existingBook: Book?
     @State private var showingAddBook = false
     @State private var searchText = ""
     @State private var searchScope: SearchScope = .all
-    @State private var selectedShelf: String = "我的藏书"
+    @State private var selectedShelf: LibraryShelfScope = .collection
 
     // 多选相关
     @State private var isSelecting = false
@@ -68,7 +67,6 @@ struct BookListView: View {
     @State private var bookForMoveShelf: Book?
 
     // 缓存：避免每帧重算（relationship fault 是主线程 I/O）
-    @State private var cachedShelfNames: [String] = ["我的藏书"]
     @State private var cachedFilteredBooks: [Book] = []
     // 标记首次加载
     @State private var needsInitialLoad = true
@@ -80,7 +78,7 @@ struct BookListView: View {
 
     /// 当前选中的 Book 对象
     private var selectedBookObjects: [Book] {
-        books.filter { selectedBooks.contains($0.persistentModelID) }
+        filteredBooks.filter { selectedBooks.contains($0.persistentModelID) }
     }
 
     var body: some View {
@@ -223,14 +221,14 @@ struct BookListView: View {
             .onChange(of: advancedSearchResults) { _, _ in recomputeFilteredBooks() }
             .onChange(of: archivedScope) { _, _ in recomputeFilteredBooks() }
             .onChange(of: books.count) { _, _ in
-                recomputeShelfNames()
                 recomputeFilteredBooks()
             }
-            .onChange(of: bookshelves.count) { _, _ in recomputeShelfNames() }
+            .onChange(of: bookshelves.map(\.persistentModelID)) { _, ids in
+                if case .shelf(let id) = selectedShelf, !ids.contains(id) { selectedShelf = .collection }
+            }
             .task {
                 if needsInitialLoad {
                     needsInitialLoad = false
-                    recomputeShelfNames()
                     recomputeFilteredBooks()
                 }
             }
@@ -254,25 +252,6 @@ struct BookListView: View {
 
     // MARK: - 缓存重算
 
-    private func recomputeShelfNames() {
-        var names: [String] = ["我的藏书"]
-
-        // 直接使用 @Query(sort: \Bookshelf.name) 的顺序，与书架 tab 保持一致
-        for shelf in bookshelves where shelf.name != "微信读书" {
-            if !names.contains(shelf.name) {
-                names.append(shelf.name)
-            }
-        }
-
-        // 微信读书虚拟书架 — 只查 tag name，不遍历所有 book.tags
-        let hasWeRead = allTags.contains { $0.name == "微信读书" }
-        if hasWeRead && !names.contains("微信读书") {
-            names.append("微信读书")
-        }
-
-        cachedShelfNames = names
-    }
-
     private func recomputeFilteredBooks() {
         let t0 = CFAbsoluteTimeGetCurrent()
         defer {
@@ -280,7 +259,7 @@ struct BookListView: View {
             AppLogger.perf("recompute: \(ms)ms count:\(cachedFilteredBooks.count) shelf:\(selectedShelf)", category: "ListPerf")
         }
         if let advResults = advancedSearchResults {
-            cachedFilteredBooks = advResults
+            showFilteredBooks(advResults)
             return
         }
 
@@ -289,27 +268,14 @@ struct BookListView: View {
         if archivedScope {
             // 「已取消收藏」范围：跨书架看全部已归档的书，再走纸质书筛选与文字匹配
             result = BookListFilter.scopedBooks(books, archivedScope: true)
-        } else if selectedShelf == "我的藏书" {
-            result = books.filter { !$0.isArchived }
-        } else if selectedShelf == "微信读书" {
-            result = books.filter { book in
-                !book.isArchived && book.wereadBookId != nil
-            }
         } else {
-            // 用反向关系：从 Bookshelf.books 取，避免遍历全部 2311 本触发 relationship fault
-            if let shelf = bookshelves.first(where: { $0.name == selectedShelf }) {
-                result = (shelf.books ?? []).filter { !$0.isArchived }
-                // 保持与 @Query 一致的排序（addedDate 降序）
-                result.sort { $0.addedDate > $1.addedDate }
-            } else {
-                result = []
-            }
+            result = selectedShelf.members(in: books, shelves: bookshelves)
         }
 
         // 纸质书筛选的"归档视图忽略"规则由 BookListFilter 统一判定（与测试同源）；
         // 书架维度是首页特有的，故额外要求当前在「我的藏书」。
         if BookListFilter.appliesPaperOnly(paperOnly: paperOnly, archivedScope: archivedScope),
-           selectedShelf == "我的藏书" {
+           selectedShelf == .collection {
             result = result.filter { $0.bookType == .paper }
         }
 
@@ -319,7 +285,12 @@ struct BookListView: View {
             result = result.filter { BookListFilter.matches(book: $0, query: query, scope: searchScope) }
         }
 
-        cachedFilteredBooks = result
+        showFilteredBooks(result)
+    }
+
+    private func showFilteredBooks(_ visible: [Book]) {
+        cachedFilteredBooks = visible
+        if !selectedBooks.isEmpty { selectedBooks.formIntersection(visible.map(\.persistentModelID)) }
     }
 
     // MARK: - 搜索栏
@@ -413,8 +384,13 @@ struct BookListView: View {
     private var shelfTabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
-                ForEach(cachedShelfNames, id: \.self) { name in
-                    shelfTab(name: name)
+                shelfTab(.collection, name: "我的藏书")
+                ForEach(bookshelves) { shelf in
+                    let name = ["我的藏书", "微信读书"].contains(shelf.name) ? "\(shelf.name)（书架）" : shelf.name
+                    shelfTab(.shelf(shelf.persistentModelID), name: name)
+                }
+                if books.contains(where: LibraryShelfScope.isWeReadMember) {
+                    shelfTab(.weRead, name: "微信读书")
                 }
             }
             .padding(.horizontal, 12)
@@ -422,8 +398,8 @@ struct BookListView: View {
         .padding(.vertical, 6)
     }
 
-    private func shelfTab(name: String) -> some View {
-        let isSelected = selectedShelf == name
+    private func shelfTab(_ scope: LibraryShelfScope, name: String) -> some View {
+        let isSelected = selectedShelf == scope
         return VStack(spacing: 4) {
             HStack(spacing: 4) {
                 Text(name)
@@ -432,7 +408,7 @@ struct BookListView: View {
                     .foregroundStyle(isSelected ? .primary : .secondary)
 
                 // 纸质书筛选按钮（紧跟"我的藏书"文字后面）
-                if name == "我的藏书" {
+                if scope == .collection {
                     Button {
                         paperOnly.toggle()
                     } label: {
@@ -452,7 +428,7 @@ struct BookListView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            selectedShelf = name
+            selectedShelf = scope
         }
     }
 
@@ -766,6 +742,9 @@ struct BatchTagView: View {
     let onDone: () -> Void
     @State private var selectedTags: Set<String> = []
 
+    @State private var isSaving = false
+    @State private var saveError: String?
+
     var body: some View {
         NavigationStack {
             Form {
@@ -773,6 +752,10 @@ struct BatchTagView: View {
                     TagSelectionEditor(selectedTags: $selectedTags)
                 }
             }
+            .interactiveDismissDisabled(isSaving)
+            .alert("标签保存失败", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(saveError ?? "") }
             .navigationTitle("为 \(books.count) 本书打标签")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -783,53 +766,25 @@ struct BatchTagView: View {
                     Button("确定") {
                         applyTags()
                     }
-                    .disabled(selectedTags.isEmpty)
+                    .disabled(selectedTags.isEmpty || isSaving)
                 }
             }
         }
     }
 
     private func applyTags() {
+        guard !isSaving else { return }
+        isSaving = true
         let container = modelContext.container
         let bookIDs = books.map(\.persistentModelID)
-        let tagNames = Array(selectedTags)
-
-        dismiss()
-
+        let names = Array(selectedTags)
         Task {
-            await Task.detached(priority: .userInitiated) {
-                let bgContext = ModelContext(container)
-                bgContext.autosaveEnabled = false
-
-                // 获取或创建标签
-                var tagMap: [String: Tag] = [:]
-                let allTags = (try? bgContext.fetch(FetchDescriptor<Tag>())) ?? []
-                for tag in allTags {
-                    tagMap[tag.name] = tag
-                }
-                for name in tagNames where tagMap[name] == nil {
-                    let newTag = Tag(name: name)
-                    bgContext.insert(newTag)
-                    tagMap[name] = newTag
-                }
-
-                // 给每本书打标签
-                for id in bookIDs {
-                    guard let book = bgContext.model(for: id) as? Book else { continue }
-                    var bookTags = book.tags ?? []
-                    for name in tagNames {
-                        if !bookTags.contains(where: { $0.name == name }),
-                           let tag = tagMap[name] {
-                            bookTags.append(tag)
-                        }
-                    }
-                    book.tags = bookTags
-                }
-
-                try? bgContext.save()
-            }.value
-
-            await MainActor.run { onDone() }
+            defer { isSaving = false }
+            do {
+                try await Task.detached { try TagMaintenance.apply(names, to: bookIDs, in: container) }.value
+                dismiss()
+                onDone()
+            } catch { saveError = error.localizedDescription }
         }
     }
 }
@@ -926,13 +881,8 @@ struct BatchStatusView: View {
     }
 
     private func applyStatus(_ status: ReadingStatus) {
-        for book in books {
-            book.status = status
-            book.statusChangedDate = Date()
-            if status == .finished {
-                book.finishedDate = Date()
-            }
-        }
+        let date = Date()
+        for book in books { book.setManualStatus(status, at: date) }
         dismiss()
         onDone()
     }
@@ -1063,9 +1013,7 @@ struct MarkReadRatingView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
-                        book.status = .finished
-                        book.statusChangedDate = Date()
-                        book.finishedDate = Date()
+                        book.setManualStatus(.finished)
                         if rating > 0 {
                             book.rating = rating
                         }

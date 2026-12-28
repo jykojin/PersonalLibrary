@@ -19,6 +19,13 @@ struct WeReadImportView: View {
     @State private var importResult: WeReadService.ImportSummary?
     @State private var showingResult = false
     @State private var filterType: BookTypeFilter = .all
+    @State private var reviewingOwnership = false
+    @State private var confirmingSeparateCopies = false
+    private let initialOwnershipReview: Set<String>?
+
+    init(initialOwnershipReview: Set<String>? = nil) {
+        self.initialOwnershipReview = initialOwnershipReview
+    }
 
     private let webService = WeReadService()
     private let skillService = WeReadSkillProvider()
@@ -31,14 +38,24 @@ struct WeReadImportView: View {
         case all = "全部"
         case ebook = "电子书"
         case audiobook = "有声书"
+
+        func includes(_ item: WeReadImportItem) -> Bool {
+            switch self {
+            case .all: return true
+            case .ebook: return item.bookType == .ebook
+            case .audiobook: return item.bookType == .audiobook
+            }
+        }
+
+        func setSelection(_ selected: Bool, in items: inout [WeReadImportItem]) {
+            for index in items.indices where includes(items[index]) {
+                items[index].isSelected = selected
+            }
+        }
     }
 
     private var filteredItems: [WeReadImportItem] {
-        switch filterType {
-        case .all: return items
-        case .ebook: return items.filter { $0.bookType == .ebook }
-        case .audiobook: return items.filter { $0.bookType == .audiobook }
-        }
+        items.filter(filterType.includes)
     }
 
     private var selectedCount: Int {
@@ -68,13 +85,15 @@ struct WeReadImportView: View {
                     } actions: {
                         Button("重试") { Task { await loadBooks() } }
                     }
+                } else if reviewingOwnership && items.isEmpty {
+                    ContentUnavailableView("待核对的书已移出远端书架", systemImage: "books.vertical")
                 } else if items.isEmpty {
                     emptyView
                 } else {
                     bookListView
                 }
             }
-            .navigationTitle("微信读书导入")
+            .navigationTitle(reviewingOwnership ? "核对旧记录归属" : "微信读书导入")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -82,8 +101,9 @@ struct WeReadImportView: View {
                 }
                 if !items.isEmpty {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("导入 (\(selectedCount))") {
-                            Task { await performImport() }
+                        Button(reviewingOwnership ? "另存 (\(selectedCount))" : "导入 (\(selectedCount))") {
+                            if reviewingOwnership { confirmingSeparateCopies = true }
+                            else { Task { await performImport() } }
                         }
                         .disabled(selectedCount == 0 || isImporting)
                     }
@@ -102,13 +122,23 @@ struct WeReadImportView: View {
                     }
                 }
             }
-            .alert("导入完成", isPresented: $showingResult) {
-                Button("好的") { dismiss() }
+            .alert("导入结果", isPresented: $showingResult) {
+                if let result = importResult, !result.ownerConfirmationIDs.isEmpty {
+                    Button("核对待确认的书") { reviewOwnership(result.ownerConfirmationIDs) }
+                }
+                Button("完成") { dismiss() }
             } message: {
                 if let result = importResult {
                     Text("成功导入 \(result.imported) 本书" +
-                         (result.skipped > 0 ? "\n跳过 \(result.skipped) 本（已存在）" : ""))
+                         (result.skipped > 0 ? "\n跳过 \(result.skipped) 本（已存在）" : "") +
+                         (result.ownerConfirmationIDs.isEmpty ? "" : "\n旧记录归属待确认 \(result.ownerConfirmationIDs.count) 本，已暂缓导入。"))
                 }
+            }
+            .alert("为当前微信读者另存 \(selectedCount) 本独立副本？", isPresented: $confirmingSeparateCopies) {
+                Button("取消", role: .cancel) {}
+                Button("另存独立副本") { Task { await performImport(separateCopies: true) } }
+            } message: {
+                Text("旧记录与新副本将分别保留各自读者的进度和划线。")
             }
             .alert("错误", isPresented: $showingError) {
                 Button("好的") {}
@@ -186,14 +216,20 @@ struct WeReadImportView: View {
         VStack(spacing: 0) {
             // 统计与筛选
             VStack(spacing: 8) {
+                if reviewingOwnership {
+                    Text("以下书号与旧记录相同，读者归属尚待核实。若出自同一读者，请在保有原登录的设备同步后再恢复书库。若需各自保留，请选中相应书籍另存独立副本。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                }
                 HStack {
                     Text("共 \(items.count) 本")
                         .font(.subheadline)
                     Spacer()
-                    Text("电子书 \(ebookCount)")
+                    Text("电子书已选 \(items.filter { $0.bookType == .ebook && $0.isSelected }.count)/\(ebookCount)")
                         .font(.caption)
                         .foregroundStyle(.blue)
-                    Text("有声书 \(audiobookCount)")
+                    Text("有声书已选 \(items.filter { $0.bookType == .audiobook && $0.isSelected }.count)/\(audiobookCount)")
                         .font(.caption)
                         .foregroundStyle(.purple)
                 }
@@ -210,8 +246,8 @@ struct WeReadImportView: View {
 
                 // 全选/取消全选
                 HStack {
-                    Button("全选") { toggleAll(selected: true) }
-                    Button("取消全选") { toggleAll(selected: false) }
+                    Button("全选") { filterType.setSelection(true, in: &items) }
+                    Button("取消全选") { filterType.setSelection(false, in: &items) }
                     Spacer()
                     if isImporting {
                         ProgressView()
@@ -248,6 +284,7 @@ struct WeReadImportView: View {
         needsWebLogin = false
         items = []
         loadedSession = nil
+        reviewingOwnership = false
         let session = importSession
         let result = await session.openShelf(mode: WeReadConnectionMode.current)
         guard !Task.isCancelled else { return }
@@ -257,12 +294,20 @@ struct WeReadImportView: View {
         case .loaded(let books):
             items = books
             loadedSession = session
+            if let initialOwnershipReview { reviewOwnership(initialOwnershipReview) }
         case .failed(let message):
             shelfError = message
         }
     }
 
-    private func performImport() async {
+    private func reviewOwnership(_ ids: Set<String>) {
+        items = items.filter { ids.contains($0.id) }
+        BookTypeFilter.all.setSelection(false, in: &items)
+        filterType = .all
+        reviewingOwnership = true
+    }
+
+    private func performImport(separateCopies: Bool = false) async {
         isImporting = true
         defer { isImporting = false }
 
@@ -270,19 +315,14 @@ struct WeReadImportView: View {
             guard let loadedSession, loadedSession.generation == importSession.generation else {
                 throw WeReadError.authFailed
             }
-            importResult = try await loadedSession.importBooks(items, in: modelContext)
+            let separateIDs = separateCopies ? Set(items.filter(\.isSelected).map(\.id)) : []
+            importResult = try await loadedSession.importBooks(items, in: modelContext, separateCopyIDs: separateIDs)
             showingResult = true
         } catch WeReadError.authFailed {
             await loadBooks()
         } catch {
             errorMessage = "导入失败: \(error.localizedDescription)"
             showingError = true
-        }
-    }
-
-    private func toggleAll(selected: Bool) {
-        for i in items.indices {
-            items[i].isSelected = selected
         }
     }
 
@@ -341,8 +381,12 @@ struct WeReadImportSession {
     }
 
     @MainActor
-    func importBooks(_ items: [WeReadImportItem], in context: ModelContext) async throws -> WeReadService.ImportSummary {
-        try await service.importBooks(items, modelContext: context, isCurrent: { provider.authorizationGeneration == generation }, connectionID: generation)
+    func importBooks(_ items: [WeReadImportItem], in context: ModelContext,
+                     separateCopyIDs: Set<String> = []) async throws -> WeReadService.ImportSummary {
+        guard provider.authorizationGeneration == generation else { throw WeReadError.authFailed }
+        let owner = try await provider.resolveLibraryOwner()
+        return try await service.importBooks(items, modelContext: context,
+            isCurrent: { provider.authorizationGeneration == generation && !Task.isCancelled }, owner: owner, separateCopyIDs: separateCopyIDs)
     }
 }
 
@@ -418,7 +462,7 @@ struct WeReadBookRow: View {
                     }
 
                     // 阅读时长
-                    let totalMinutes = (item.readingTime + item.ttsTime) / 60
+                    let totalMinutes = Int(item.totalReadingSeconds / 60)
                     if totalMinutes > 0 {
                         Text(formatDuration(totalMinutes))
                             .font(.caption2)

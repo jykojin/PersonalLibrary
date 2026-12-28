@@ -4,16 +4,46 @@ import UIKit
 @testable import PersonalLibrary
 
 extension ExternalBoundaryTests {
+    @Test("手选封面只接受不带账号信息的网页图片地址")
+    func selectedCoverAddressIsCredentialFree() {
+        #expect(!CoverImageBytes.isDownloadable("https://reader@example.com/book.jpg"))
+        #expect(CoverImageBytes.isDownloadable("https://images.example/book.jpg"))
+    }
+
+    @Test("手选网页图片保留可裁剪的原始数据，每跳都在传输层限量并排除本地地址")
+    func selectedCoverUsesBoundedPublicTransport() async throws {
+        let first = try #require(URL(string: "https://catalog.example/selected.jpg"))
+        let original = Data(repeating: 42, count: 256)
+        let wire = CoverFixtureWire(routes: [first.absoluteString: original])
+        let payload = await CoverImageBytes.downloadSelected(first, referer: "https://catalog.example/", userAgent: "test",
+            hostResolver: CoverFixtureResolver(), transport: NetworkPinnedHTTPTransport(connectionFactory: wire))
+        #expect(payload == original)
+        #expect(await wire.limits == [CoverImageBytes.maxBytes + 65_536])
+        let redirect = CoverFixtureWire(redirect: "https://intranet.example/selected.jpg")
+        #expect(await CoverImageBytes.downloadSelected(first, referer: "", userAgent: nil,
+            hostResolver: CoverFixtureResolver(), transport: NetworkPinnedHTTPTransport(connectionFactory: redirect)) == nil)
+        #expect(await redirect.hosts == ["catalog.example"])
+    }
+    @Test("微信封面下载丢弃状态正常但没有图片的响应")
+    func ignoresNonImageResponse() async {
+        let address = "https://images.example/cover.png"
+        let wire = CoverFixtureWire(routes: [address: Data(repeating: 65, count: 2048)])
+        let data = await BookService.downloadImage(from: address, maximumResponseBytes: 2048,
+            hostResolver: CoverFixtureResolver(), transport: NetworkPinnedHTTPTransport(connectionFactory: wire))
+        #expect(data == nil)
+    }
+
     @Test("封面下载保留 CDN 查询参数，并验证重定向后的分发域名")
     func coverFollowsPublicCDNWithQuery() async {
         let resolver = CoverFixtureResolver()
-        let wire = CoverFixtureWire(redirect: "https://images.example/cover.png?size=200")
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 16)).pngData { _ in }
+        let wire = CoverFixtureWire(redirect: "https://images.example/cover.png?size=200", body: image)
         let data = await BookService.downloadImage(from: "https://catalog.example/cover?id=1",
-            maximumResponseBytes: 4, hostResolver: resolver, transport: NetworkPinnedHTTPTransport(connectionFactory: wire))
-        #expect(data == Data([1, 2, 3, 4]))
+            maximumResponseBytes: image.count, hostResolver: resolver, transport: NetworkPinnedHTTPTransport(connectionFactory: wire))
+        #expect(data == image)
         #expect(await wire.hosts == ["catalog.example", "images.example"])
         #expect(await wire.requestTargets == ["/cover?id=1", "/cover.png?size=200"])
-        #expect(await wire.limits.allSatisfy { $0 <= 65_536 + 4 })
+        #expect(await wire.limits.allSatisfy { $0 <= 65_536 + image.count })
     }
 
     @Test("封面读取限制从传输层生效，到达限制的内容仍可读")
@@ -107,12 +137,14 @@ struct CatalogCoverVPNTests {
 
 private actor CoverFixtureWire: AIPinnedConnectionFactory {
     let redirect: String?
+    let body: Data
     let routes: [String: Data]?
     private(set) var hosts: [String] = []
     private(set) var limits: [Int] = []
     private(set) var requestTargets: [String] = []
 
-    init(redirect: String? = nil, routes: [String: Data]? = nil) {
+    init(redirect: String? = nil, routes: [String: Data]? = nil, body: Data = Data([1, 2, 3, 4])) {
+        self.body = body
         self.redirect = redirect
         self.routes = routes
     }
@@ -135,8 +167,8 @@ private actor CoverFixtureWire: AIPinnedConnectionFactory {
         if serverName == "catalog.example", let redirect {
             return Data(("HTTP/1.1 302 Found\r\nLocation: " + redirect + "\r\nContent-Length: 0\r\n\r\n").utf8)
         }
-        var data = Data("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".utf8)
-        data.append(contentsOf: [1, 2, 3, 4])
+        var data = Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n".utf8)
+        data.append(body)
         return data
     }
 }

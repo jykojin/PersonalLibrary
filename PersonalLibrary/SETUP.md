@@ -7,27 +7,18 @@
 
 ## 创建 Xcode 项目
 
-源代码文件已经准备好了。你需要在 Xcode 中创建项目，然后把这些文件加进去：
+在本目录安装 XcodeGen，并在首次构建时从示例建立本地签名配置。安装到真机时，在 `Config.xcconfig` 填写自己的开发团队和应用标识。
 
-### 步骤 1: 新建项目
-1. 打开 Xcode → File → New → Project
-2. 选择 **iOS** → **App** → Next
-3. 填写信息：
-   - Product Name: `PersonalLibrary`
-   - Organization Identifier: `com.example`（改成你自己的）
-   - Interface: **SwiftUI**
-   - Storage: **SwiftData**
-   - Language: **Swift**
-4. 选择保存位置为本目录（覆盖 PersonalLibrary.xcodeproj）
+```sh
+brew install xcodegen
+test -f Config.xcconfig || cp Config.xcconfig.example Config.xcconfig
+xcodegen generate
+open PersonalLibrary.xcodeproj
+```
 
-### 步骤 2: 替换文件
-1. 在 Xcode 左侧 Navigator 中删除自动生成的 `ContentView.swift` 和 `Item.swift`
-2. 右键 PersonalLibrary 文件夹 → Add Files to "PersonalLibrary"
-3. 选中 `Models/`、`Views/`、`Services/` 文件夹（勾选 "Create groups"）
-4. 把现有的 `PersonalLibraryApp.swift` 和 `ContentView.swift` 也替换进去
+`project.yml` 在生成工程时将仓库中的 `Package.resolved` 复制到 Xcode 工作区。升级依赖时，用 Xcode 解析并验证新版本，再将工作区的锁文件复制回本目录。命令行和 CI 使用 `-onlyUsePackageVersionsFromResolvedFile` 复现相同版本。
 
-### 步骤 3: 运行
-- 选择 iPhone 模拟器 → ⌘R 运行
+在 Xcode 中选择已安装的 iPhone 模拟器后按 ⌘R。自动选择模拟器、运行回归和检查实时目录服务的命令见 [README](../README.md)。
 
 ## 项目结构
 

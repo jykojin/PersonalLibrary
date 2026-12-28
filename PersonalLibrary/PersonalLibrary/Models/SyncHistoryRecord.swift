@@ -13,6 +13,7 @@ final class SyncHistoryRecord {
     var statusUpdated: Int
     var booksArchived: Int
     var booksEnriched: Int = 0
+    var ownerConfirmationCount: Int = 0
     var errorMessage: String?
     var triggeredBy: String
 
@@ -66,6 +67,7 @@ final class SyncHistoryRecord {
         if progressUpdated > 0 { parts.append("更新\(progressUpdated)") }
         if statusUpdated > 0 { parts.append("状态\(statusUpdated)") }
         if booksArchived > 0 { parts.append("移除\(booksArchived)") }
+        if ownerConfirmationCount > 0 { parts.append("旧记录归属待确认 \(ownerConfirmationCount) 本") }
         if parts.isEmpty { return "无变化" }
         return parts.joined(separator: "，")
     }

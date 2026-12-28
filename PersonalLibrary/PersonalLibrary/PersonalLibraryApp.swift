@@ -132,10 +132,15 @@ struct StartupCoverTarget: Equatable, Sendable {
     }
 
     func download(in container: ModelContainer, using service: CoverFetchService = .shared) async -> Bool {
-        guard !Task.isCancelled, matchingBook(in: ModelContext(container)) != nil,
-              let data = await service.fetchCoverThrottled(
-                  coverImageURL: coverURL, isbn: isbn, doubanURL: doubanURL, title: title, author: author
-              ), data.count > 100 else { return false }
+        guard !Task.isCancelled, matchingBook(in: ModelContext(container)) != nil else { return false }
+        let downloaded = await EnrichmentRequestEligibility.$current.withValue({
+            matchingBook(in: ModelContext(container)) != nil
+        }) {
+            await service.fetchCoverThrottled(
+                coverImageURL: coverURL, isbn: isbn, doubanURL: doubanURL, title: title, author: author
+            )
+        }
+        guard let data = downloaded, data.count > 100 else { return false }
         return await save(data, in: container)
     }
 

@@ -22,7 +22,7 @@ actor ExcelImportExportService {
         "微信读书ID", "微信读书进度", "微信读书阅读时长",
         "开始阅读日期", "状态变更时间",
         "用户导入书", "开始日期为估算",
-        "AI简介", "微信读书划线"
+        "AI简介", "微信读书划线", "出版日期"
     ]
 
     /// 历史导出曾使用「AI介绍」，更早使用「书籍介绍」；导入时继续兼容。
@@ -69,7 +69,7 @@ actor ExcelImportExportService {
             throw ImportError.noWorksheet
         }
 
-        let worksheet = try xlsxFile.parseWorksheet(at: firstPath)
+        let worksheet = try checkedWorksheet(in: xlsxFile, at: firstPath, sharedStrings: sharedStrings)
         guard let rows = worksheet.data?.rows, rows.count > 1 else {
             throw ImportError.noData
         }
@@ -146,7 +146,7 @@ actor ExcelImportExportService {
         guard let firstPath = try xlsxFile.parseWorksheetPaths().first else {
             throw ImportError.noWorksheet
         }
-        let worksheet = try xlsxFile.parseWorksheet(at: firstPath)
+        let worksheet = try checkedWorksheet(in: xlsxFile, at: firstPath, sharedStrings: sharedStrings)
         guard let rows = worksheet.data?.rows, rows.count > 1 else {
             throw ImportError.noData
         }
@@ -192,13 +192,14 @@ actor ExcelImportExportService {
 
     /// 把一本书转换为已转义的字段数组（顺序与 `columnHeaders` 一致）。
     nonisolated private func makeFields(for book: Book, index: Int, dateFormatter: DateFormatter) -> [String] {
+        let publishDate = PublicationDateParser.format(book.publishDate)
         let raw: [String] = [
             String(index + 1),                                         // 序号
             book.title,                                                // 书名
             book.author,                                               // 作者
             book.translator ?? "",                                     // 译者
             book.publisher ?? "",                                      // 出版社
-            formatPublishDate(book.publishDate),                        // 出版年份
+            String(publishDate.prefix(4)),                        // 出版年份
             book.isbn ?? "",                                           // ISBN
             book.price ?? "",                                          // 定价
             book.totalPages > 0 ? String(book.totalPages) : "",        // 总页数
@@ -225,7 +226,8 @@ actor ExcelImportExportService {
             book.isWereadUserImported ? "是" : "",                                // 用户导入书
             book.isStartedReadingDateEstimated ? "是" : "",                       // 开始日期为估算
             book.bookIntroduction ?? "",                                         // 书籍介绍
-            book.wereadHighlights ?? ""                                          // 微信读书划线
+            book.wereadHighlights ?? "",                                         // 微信读书划线
+            publishDate                                                          // 出版日期
         ]
         // 沿用原有字段处理（制表符替换、CSV 公式注入防护）
         return raw.map { escapeField($0) }
@@ -264,6 +266,19 @@ actor ExcelImportExportService {
     }
 
     // MARK: - Private Helpers
+
+    nonisolated private func checkedWorksheet(in file: XLSXFile, at path: String, sharedStrings: SharedStrings?) throws -> Worksheet {
+        // WorkbookLimits 已在 ZIP 中校验 XML 结构与坐标，拒绝指向未经预检的二进制部件。
+        guard (path as NSString).pathExtension.lowercased() == "xml" else { throw ImportError.invalidFormat }
+        let sheet = try file.parseWorksheet(at: path)
+        for row in sheet.data?.rows ?? [] {
+            for cell in row.cells where cell.type == .sharedString {
+                guard let index = cell.value.flatMap(Int.init),
+                      sharedStrings?.items.indices.contains(index) == true else { throw ImportError.invalidFormat }
+            }
+        }
+        return sheet
+    }
 
     nonisolated private func buildColumnMap(headerRow: Row, sharedStrings: SharedStrings?) -> [String: Int] {
         var map: [String: Int] = [:]
@@ -339,6 +354,7 @@ actor ExcelImportExportService {
         let doubanURL = columnMap["豆瓣链接"].flatMap { getCellValue(row: row, columnIndex: $0, sharedStrings: sharedStrings) }
         // 支持"封面链接"列（私家书藏导出格式）
         let coverLink = columnMap["封面链接"].flatMap { getCellValue(row: row, columnIndex: $0, sharedStrings: sharedStrings) }
+        let preciseDate = columnMap["出版日期"].flatMap { getCellValue(row: row, columnIndex: $0, sharedStrings: sharedStrings) }
         let publishYear = columnMap["出版年份"].flatMap { getCellValue(row: row, columnIndex: $0, sharedStrings: sharedStrings) }
 
         let totalPages = pagesStr.flatMap { Int($0.replacingOccurrences(of: ".0", with: "")) } ?? 0
@@ -352,7 +368,7 @@ actor ExcelImportExportService {
             translator: translator,
             isbn: isbn,
             publisher: publisher,
-            publishDate: PublicationDateParser.parse(publishYear),
+            publishDate: PublicationDateParser.parse(preciseDate) ?? PublicationDateParser.parse(publishYear),
             totalPages: totalPages,
             price: priceStr,
             doubanURL: doubanURL,
@@ -511,13 +527,6 @@ actor ExcelImportExportService {
         case .wishlist: return "想读"
         case .dropped: return "弃读"
         }
-    }
-
-    nonisolated private func formatPublishDate(_ date: Date?) -> String {
-        guard let date else { return "" }
-        let calendar = Calendar.current
-        let year = calendar.component(.year, from: date)
-        return String(year)
     }
 
     /// 根据 ISBN 生成封面 URL

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 同一登录方式的所有提供器共享凭据。Keychain 操作和缓存更新在同一个临界区。
 final class WeReadCredentialSession: @unchecked Sendable {
@@ -9,6 +10,8 @@ final class WeReadCredentialSession: @unchecked Sendable {
     private let lock = NSLock()
     private var cached: String?
     private var currentGeneration = UUID()
+    private var readerOwner: UUID?
+    private var legacyID: UUID?
     private typealias RequestTask = Task<(Data, URLResponse), Error>
     private var activeRequests: [UUID: RequestTask] = [:]
 
@@ -31,6 +34,53 @@ final class WeReadCredentialSession: @unchecked Sendable {
     private struct StoredCredential: Codable {
         let connectionID: UUID
         let credential: String
+        var version: Int?
+        var readerOwner: UUID?
+        var legacyID: UUID?
+    }
+
+    /// 同一已验证账号在独立设备上产生相同书库标识；书库本身不保存 VID 或凭据。
+    private static func readerID(_ vid: String) -> UUID {
+        let bytes = SHA256.hash(data: Data(("PersonalLibrary:WeRead:reader:v1:" + vid).utf8))
+        var value = bytes.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
+        // UUIDv8 区分已核实的跨设备读者与旧版随机连接 UUIDv4。
+        value.6 = (value.6 & 0x0f) | 0x80
+        value.8 = (value.8 & 0x3f) | 0x80
+        return UUID(uuid: value)
+    }
+
+    private func rememberLegacyOwner() {
+        guard let readerOwner, let legacyID else { return }
+        let key = "weread.legacyOwners." + readerOwner.uuidString
+        var aliases = revocations.stringArray(forKey: key) ?? []
+        if !aliases.contains(legacyID.uuidString) {
+            aliases.append(legacyID.uuidString)
+            revocations.set(aliases, forKey: key)
+        }
+    }
+
+    var libraryOwner: WeReadLibraryOwner {
+        lock.withLock {
+            _ = credential()
+            guard let readerOwner else { return WeReadLibraryOwner(id: currentGeneration) }
+            let key = "weread.legacyOwners." + readerOwner.uuidString
+            let aliases = (revocations.stringArray(forKey: key) ?? []).compactMap(UUID.init(uuidString:))
+            return WeReadLibraryOwner(id: readerOwner, legacyIDs: Set(aliases))
+        }
+    }
+
+    var hasVerifiedOwner: Bool { lock.withLock { _ = credential(); return readerOwner != nil } }
+
+    func bindReader(_ vid: String, generation: UUID) throws {
+        try lock.withLock {
+            let value = credential()
+            guard generation == currentGeneration, !value.isEmpty else { throw CancellationError() }
+            let owner = Self.readerID(vid)
+            guard readerOwner == nil || readerOwner == owner else { throw WeReadError.authFailed }
+            try write(value, connection: generation, owner: owner, legacy: legacyID)
+            readerOwner = owner
+            rememberLegacyOwner()
+        }
     }
 
     var generation: UUID {
@@ -46,7 +96,10 @@ final class WeReadCredentialSession: @unchecked Sendable {
     private func credential() -> String {
         if revocations.bool(forKey: revocationKey) {
             // 钥匙串上次无法删除时，先重试清理；即使仍然失败也不读取旧凭据。
+            if cached?.isEmpty == false { currentGeneration = UUID() }
             cached = ""
+            readerOwner = nil
+            legacyID = nil
             removeRevokedCredential()
             return ""
         }
@@ -59,19 +112,25 @@ final class WeReadCredentialSession: @unchecked Sendable {
             : (raw.hasPrefix("wrk-") ? raw : "")
         guard !value.isEmpty else { return "" }
         let scope = record?.connectionID ?? currentGeneration
+        let owner = key == KeychainService.wereadCookieKey
+            ? WeReadLoginPolicy.readerID(in: value).map(Self.readerID) : record?.readerOwner
+        let legacy = record?.version == nil ? record?.connectionID : record?.legacyID
         if record == nil || value != raw {
             // 首次迁移只有在连接标识也落盘后才允许授权。
-            guard (try? write(value, connection: scope)) != nil else { return "" }
+            guard (try? write(value, connection: scope, owner: owner, legacy: legacy)) != nil else { return "" }
         }
         currentGeneration = scope
+        readerOwner = owner
+        legacyID = legacy
+        rememberLegacyOwner()
         cached = value
         return value
     }
 
     func read() -> String { lock.withLock { credential() } }
 
-    private func write(_ value: String, connection: UUID) throws {
-        let record = StoredCredential(connectionID: connection, credential: value)
+    private func write(_ value: String, connection: UUID, owner: UUID?, legacy: UUID?) throws {
+        let record = StoredCredential(connectionID: connection, credential: value, version: 2, readerOwner: owner, legacyID: legacy)
         let data = try JSONEncoder().encode(record)
         guard writeStored(key, String(decoding: data, as: UTF8.self)) else {
             throw WeReadError.credentialStorageFailed
@@ -81,11 +140,17 @@ final class WeReadCredentialSession: @unchecked Sendable {
     func replace(with value: String, ifCurrent generation: UUID? = nil) throws {
         guard !value.isEmpty else { throw WeReadError.authFailed }
         let requests = try lock.withLock {
-            _ = credential()
+            let previous = credential()
             if let generation, currentGeneration != generation { throw CancellationError() }
             let next = UUID()
-            try write(value, connection: next)
+            let owner = key == KeychainService.wereadCookieKey
+                ? WeReadLoginPolicy.readerID(in: value).map(Self.readerID) : (value == previous ? readerOwner : nil)
+            let legacy = value == previous || (owner != nil && owner == readerOwner) ? legacyID : nil
+            try write(value, connection: next, owner: owner, legacy: legacy)
             cached = value
+            readerOwner = owner
+            legacyID = legacy
+            rememberLegacyOwner()
             currentGeneration = next
             clearRevocation()
             return takeActiveRequests()
@@ -117,6 +182,8 @@ final class WeReadCredentialSession: @unchecked Sendable {
         revocations.set(true, forKey: revocationKey)
         revocations.synchronize()
         cached = ""
+        readerOwner = nil
+        legacyID = nil
         currentGeneration = UUID()
         removeRevokedCredential()
         return takeActiveRequests()
@@ -129,7 +196,7 @@ final class WeReadCredentialSession: @unchecked Sendable {
             let updated = transform(current)
             guard updated != current else { return nil }
             guard WeReadLoginPolicy.hasSameReader(current, updated) else { return revoke() }
-            try write(updated, connection: generation)
+            try write(updated, connection: generation, owner: readerOwner, legacy: legacyID)
             cached = updated
             return nil
         }
@@ -205,6 +272,14 @@ enum WeReadLoginPolicy {
 
     static func normalize(_ header: String) -> String {
         serialize(fields(in: header))
+    }
+
+    static func readerID(in header: String) -> String? { validReaderID(fields(in: header)["wr_vid"]) }
+
+    static func validReaderID(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw.utf8.count <= 20,
+              raw.utf8.allSatisfy({ (48...57).contains($0) }), let number = UInt64(raw), number > 0 else { return nil }
+        return String(number)
     }
 
     static func applying(_ cookies: [HTTPCookie], to header: String) -> String {

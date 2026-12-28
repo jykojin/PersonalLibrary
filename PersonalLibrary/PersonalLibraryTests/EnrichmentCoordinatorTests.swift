@@ -1,9 +1,36 @@
 import Foundation
+import SwiftData
 import Testing
 @testable import PersonalLibrary
 
 @Suite("Enrichment Coordinator Tests")
 struct EnrichmentCoordinatorTests {
+    @MainActor
+    @Test("微信导入书在传统搜索期间被归档，后续 AI 请求不再启动")
+    func archiveDuringCatalogLookupStopsAI() async throws {
+        let library = try ModelContainer(for: Book.self, ImportRecord.self, SyncHistoryRecord.self,
+                                         configurations: .init(isStoredInMemoryOnly: true))
+        let book = Book(title: "验证阶段", author: "作者", bookType: .ebook)
+        book.wereadBookId = "CB_local"
+        book.isWereadUserImported = true
+        book.wereadEnrichedDate = .now
+        library.mainContext.insert(book)
+        try library.mainContext.save()
+        let provider = MockWeReadDataSource()
+        await provider.setBooks([WeReadImportItem(id: "CB_local", title: book.title, author: book.author,
+                                                  bookType: .ebook, isUserImported: true)])
+        await provider.setNotebookCounts(["CB_local": 0])
+        let recorder = CoordinatorRecorder()
+        let catalog = StubBookMetadataLookup(recorder: recorder)
+        let coordinator = EnrichmentCoordinator(metadataLookup: catalog, aiEnricher: StubAIEnricher(recorder: recorder)) { _ in
+            book.isArchived = true
+            try? library.mainContext.save()
+        }
+        _ = await WeReadSyncService(provider: provider, enrichmentCoordinator: coordinator)
+            .sync(container: library, skipLockCheck: true)
+        #expect(book.isArchived)
+        #expect(await recorder.values == ["metadata"])
+    }
     @Test("表单补全仅在普通模式缺作者简介时查询本地书库", arguments: [
         (EnrichmentMode.aiOnly, nil as String?, false),
         (.aiIntroductionOnly, nil, false),

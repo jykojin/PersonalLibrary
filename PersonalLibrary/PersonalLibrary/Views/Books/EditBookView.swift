@@ -240,6 +240,7 @@ struct EditBookView: View {
                 Spacer()
                 if let date = publishDate {
                     Text(date, format: .dateTime.year().month())
+                        .environment(\.timeZone, PublicationDateParser.utcCalendar.timeZone)
                         .foregroundStyle(.primary)
                     Button {
                         publishDate = nil
@@ -655,7 +656,15 @@ struct EditBookView: View {
             return report
         }
 
-        guard original.hasSameBookIdentity(as: makeEnrichmentDraft()) else { return report }
+        guard !Task.isCancelled, !book.isArchived, book.wereadBookId == bookId,
+              WeReadConnectionMode.current == mode, service.authorizationGeneration == connection,
+              original.hasSameBookIdentity(as: makeEnrichmentDraft()) else { return report }
+        do {
+            _ = try await service.resolveLibraryOwner()
+        } catch {
+            report.detail = error.localizedDescription
+            return report
+        }
         guard canRead() else {
             report.detail = "此藏书与当前微信读书连接不匹配，已跳过阅读记录。"
             return report
@@ -762,16 +771,7 @@ struct EditBookView: View {
 
     /// 从本地数据库查找同名作者的最详细简介
     private func findLocalAuthorDescription(for authorName: String) -> String? {
-        let descriptor = FetchDescriptor<Book>()
-        guard let allBooks = try? modelContext.fetch(descriptor) else { return nil }
-
-        let bestDesc = allBooks
-            .filter { $0.author == authorName && $0.persistentModelID != book.persistentModelID }
-            .compactMap { $0.authorDescription }
-            .filter { !$0.isEmpty }
-            .max(by: { $0.count < $1.count })
-
-        return bestDesc
+        BookService.localAuthorDescription(for: authorName, excluding: book.persistentModelID, in: modelContext)
     }
 
     static func applyCoverChanges(to book: Book, data: Data?, edited: Bool,
@@ -887,11 +887,7 @@ struct EditBookValues {
         if doubanURL != original.doubanURL { book.doubanURL = doubanURL }
         if bookType != original.bookType { book.bookType = bookType }
         let now = Date()
-        if status != original.status && status != book.status {
-            book.status = status
-            book.statusChangedDate = now
-            if status == .finished && book.finishedDate == nil { book.finishedDate = now }
-        }
+        if status != original.status { book.setManualStatus(status, at: now) }
         if shelfID != original.shelfID {
             if let shelfID {
                 var shelves = FetchDescriptor<Bookshelf>(predicate: #Predicate { $0.persistentModelID == shelfID })
@@ -982,7 +978,7 @@ private struct EditBookDatePicker: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("确定") {
-                        date = pickedDate
+                        date = PublicationDateParser.pickedDay(pickedDate, in: .current)
                         dismiss()
                     }
                 }
@@ -1187,47 +1183,19 @@ enum CoverImageBytes {
         return "\(pageURL.scheme ?? "https")://\(host)/"
     }
 
-    /// 校验图片 src 是否可安全下载：仅 https + 阻断内网/本地/特殊主机（SSRF 防护）。
-    /// 不做域名白名单——搜索引擎图床域名无法穷举，白名单会误杀真实封面；
-    /// 改为阻断内网目标，兼顾安全与可用。
     static func isDownloadable(_ src: String) -> Bool {
-        guard let url = URL(string: src), url.scheme == "https",
-              let rawHost = url.host?.lowercased(), !rawHost.isEmpty,
-              // host 不能只由点组成（"." / ".jpg" 等畸形 host）
-              !rawHost.allSatisfy({ $0 == "." }), rawHost.first != "." else { return false }
-        // 先把十进制/八进制/十六进制等非点分 IPv4 编码规范化成点分十进制，
-        // 否则 "2130706433"/"0x7f.0.0.1" 这类会绕过下面的 hasPrefix 网段检查（SSRF）。
-        let host = canonicalizedIPv4(rawHost) ?? rawHost
-        // localhost / .local
-        if host == "localhost" || host.hasSuffix(".local") { return false }
-        // IPv4 回环 / 任意地址 / 内网网段 / link-local
-        if host == "127.0.0.1" || host == "0.0.0.0" { return false }
-        if host.hasPrefix("127.") { return false }   // 整个 127/8 回环段
-        if host.hasPrefix("10.") || host.hasPrefix("192.168.")
-            || host.hasPrefix("169.254.") { return false }
-        // 172.16.0.0–172.31.255.255
-        if host.hasPrefix("172.") {
-            let parts = host.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) { return false }
-        }
-        // IPv6（URL.host 已去掉方括号）：回环 ::1、link-local fe80::/10、ULA fc00::/7、IPv4 映射
-        if host == "::1" || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") { return false }
-        if host.hasPrefix("::ffff:") { return false }   // IPv4-mapped IPv6，避免映射内网地址绕过
-        return true
+        guard let url = URL(string: src) else { return false }
+        return (try? AIEndpointPolicy.validate(url, for: .publicCover)) != nil
     }
 
-    /// 把任意合法 IPv4 表示（十进制 2130706433 / 十六进制 0xc0a80101 / 八进制 / 点分混合）
-    /// 规范化成点分十进制 "a.b.c.d"；非 IPv4 主机（域名/IPv6）返回 nil。
-    /// 用 inet_aton（支持所有历史 IPv4 写法），再用 inet_ntop 转回标准点分。
-    static func canonicalizedIPv4(_ host: String) -> String? {
-        // 必须全部由 IPv4 允许的字符组成，排除域名（含字母 g-z、连字符等）
-        guard !host.isEmpty,
-              host.allSatisfy({ $0.isHexDigit || $0 == "." || $0 == "x" || $0 == "X" }) else { return nil }
-        var addr = in_addr()
-        guard inet_aton(host, &addr) == 1 else { return nil }
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
-        return String(cString: buf)
+    static func downloadSelected(_ url: URL, referer: String, userAgent: String?,
+                                 hostResolver: any AIHostAddressResolving = SystemAIHostResolver(),
+                                 transport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport()) async -> Data? {
+        let client = SecureAIHTTPDataClient(maximumResponseBytes: maxBytes, purpose: .selectedCover(referer: referer, userAgent: userAgent),
+                                            hostResolver: hostResolver, transport: transport)
+        guard let (data, response) = try? await client.data(for: URLRequest(url: url, timeoutInterval: 15)),
+              (response as? HTTPURLResponse)?.statusCode == 200, isAcceptable(data) else { return nil }
+        return data
     }
 
     /// 剥离 HTTP 头值里的 CR/LF 与控制字符，防止页面可控的 navigator.userAgent
@@ -1352,17 +1320,10 @@ private struct CoverBrowser: UIViewRepresentable {
         }
 
         private func download(url: URL, referer: String, userAgent: String?) {
-            var req = URLRequest(url: url)
-            req.setValue(CoverImageBytes.sanitizeHeaderValue(referer), forHTTPHeaderField: "Referer")
-            // userAgent 取自页面可控的 navigator.userAgent，剥离 CRLF 防头注入
-            if let userAgent {
-                req.setValue(CoverImageBytes.sanitizeHeaderValue(userAgent), forHTTPHeaderField: "User-Agent")
+            Task { [weak self] in
+                guard let data = await CoverImageBytes.downloadSelected(url, referer: referer, userAgent: userAgent) else { return }
+                self?.deliver(data)
             }
-            req.timeoutInterval = 15
-            URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-                guard let self, let data, CoverImageBytes.isAcceptable(data) else { return }
-                self.deliver(data)
-            }.resume()
         }
 
         private func deliver(_ data: Data) {

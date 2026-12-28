@@ -322,6 +322,10 @@ struct AIConfigStore {
         }
     }
 
+    func snapshot() -> (AIConfig, Int) {
+        Self.persistenceLock.withLock { (loadUnlocked(), defaults.integer(forKey: Keys.revision)) }
+    }
+
     private func loadUnlocked() -> AIConfig {
         let platform = defaults.string(forKey: Keys.platform)
             .flatMap(AIPlatformPreset.init(rawValue:)) ?? .bailian

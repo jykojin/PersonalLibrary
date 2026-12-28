@@ -1,6 +1,20 @@
 import Foundation
 
 enum PublicationDateParser {
+    static let utcCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }()
+
+    /// 日期选择器给出本地时刻，出版日按用户选中的年月日存为 UTC 零点。
+    static func pickedDay(_ date: Date, in timeZone: TimeZone) -> Date {
+        var local = utcCalendar
+        local.timeZone = timeZone
+        let components = local.dateComponents([.year, .month, .day], from: date)
+        return utcCalendar.date(from: components) ?? date
+    }
+
     static func parse(_ value: String?) -> Date? {
         guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
             return nil
@@ -40,8 +54,7 @@ enum PublicationDateParser {
 
         let month = parts.count > 1 ? parts[1] : 1
         let day = parts.count > 2 ? parts[2] : 1
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let calendar = utcCalendar
         let requested = DateComponents(year: year, month: month, day: day)
         guard let date = calendar.date(from: requested),
               calendar.dateComponents([.year, .month, .day], from: date) == requested else {
@@ -110,13 +123,16 @@ enum PublicationDateParser {
         return parse("\(year)-\(month)-\(day)")
     }
 
-    static func format(_ date: Date?) -> String {
-        guard let date else { return "" }
+    private static let outputFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    static func format(_ date: Date?) -> String {
+        date.map { outputFormatter.string(from: $0) } ?? ""
     }
 }

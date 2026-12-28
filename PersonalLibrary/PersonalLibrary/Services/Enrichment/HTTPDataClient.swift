@@ -53,7 +53,8 @@ final class URLSessionHTTPDataClient: HTTPDataClient, @unchecked Sendable {
     }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await sessionDelegate.data(for: request, using: session)
+        try await EnrichmentRequestEligibility.check()
+        return try await sessionDelegate.data(for: request, using: session)
     }
 
     private static func allowsMetadataRedirect(from original: URL, to redirected: URL) -> Bool {
@@ -72,6 +73,7 @@ private final class BoundedHTTPSessionDelegate: NSObject, URLSessionDataDelegate
     private struct TransferState {
         var buffer: BoundedHTTPResponseBuffer
         var response: URLResponse?
+        let eligibility: (@Sendable () async -> Bool)?
         let continuation: CheckedContinuation<(Data, URLResponse), Error>
     }
 
@@ -98,6 +100,7 @@ private final class BoundedHTTPSessionDelegate: NSObject, URLSessionDataDelegate
                         buffer: BoundedHTTPResponseBuffer(
                             maximumResponseBytes: maximumResponseBytes
                         ),
+                        eligibility: EnrichmentRequestEligibility.current,
                         continuation: continuation
                     )
                     return false
@@ -118,16 +121,18 @@ private final class BoundedHTTPSessionDelegate: NSObject, URLSessionDataDelegate
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
         guard let original = task.originalRequest?.url,
               let redirected = request.url,
-              allowsRedirect(original, redirected) else {
-            completionHandler(nil)
-            return
+              allowsRedirect(original, redirected) else { return nil }
+        let eligibility = lock.withLock { transfers[task.taskIdentifier]?.eligibility }
+        if await eligibility?() == false {
+            finish(taskIdentifier: task.taskIdentifier, throwing: CancellationError())
+            task.cancel()
+            return nil
         }
-        completionHandler(request)
+        return lock.withLock { transfers[task.taskIdentifier] == nil ? nil : request }
     }
 
     func urlSession(
@@ -638,18 +643,21 @@ final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
     private let hostResolver: any AIHostAddressResolving
     private let pinnedTransport: any AIPinnedHTTPTransport
     private let maximumResponseBytes: Int
+    private let permitsRequest: @Sendable () -> Bool
 
     init(
         maximumResponseBytes: Int = 2_000_000,
         purpose: PinnedHTTPPurpose = .aiEndpoint,
         hostResolver: any AIHostAddressResolving = SystemAIHostResolver(),
-        transport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport()
+        transport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport(),
+        permitsRequest: @escaping @Sendable () -> Bool = { true }
     ) {
         let maximumResponseBytes = max(0, maximumResponseBytes)
         self.purpose = purpose
         self.hostResolver = hostResolver
         self.pinnedTransport = transport
         self.maximumResponseBytes = maximumResponseBytes
+        self.permitsRequest = permitsRequest
     }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -660,10 +668,17 @@ final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
             currentRequest = URLRequest(url: url, timeoutInterval: request.timeoutInterval)
             if case let .catalogCover(resource) = purpose {
                 resource.applyPublicHeaders(to: &currentRequest)
+            } else if case let .selectedCover(referer, userAgent) = purpose {
+                currentRequest.setValue(CoverImageBytes.sanitizeHeaderValue(referer), forHTTPHeaderField: "Referer")
+                if let userAgent {
+                    currentRequest.setValue(CoverImageBytes.sanitizeHeaderValue(userAgent), forHTTPHeaderField: "User-Agent")
+                }
             }
         }
         for redirectCount in 0...5 {
-            guard let url = currentRequest.url, let host = url.host else {
+            try await EnrichmentRequestEligibility.check()
+            guard permitsRequest() else { throw CancellationError() }
+            guard let url = currentRequest.url, let host = AIEndpointPolicy.hostName(of: url) else {
                 throw AIEndpointPolicyError.missingHost
             }
             try AIEndpointPolicy.validate(url, for: purpose)
@@ -676,6 +691,8 @@ final class SecureAIHTTPDataClient: HTTPDataClient, @unchecked Sendable {
             }
             var result: (Data, HTTPURLResponse)?
             for (index, address) in addresses.enumerated() {
+                try await EnrichmentRequestEligibility.check()
+                guard permitsRequest() else { throw CancellationError() }
                 do {
                     result = try await pinnedTransport.data(
                         for: currentRequest,

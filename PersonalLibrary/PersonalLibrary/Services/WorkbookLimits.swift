@@ -33,7 +33,7 @@ struct WorkbookLimits: Sendable {
 
     func validate(_ data: Data) throws {
         guard data.count <= fileBytes else { throw ImportError.limitExceeded }
-        guard let archive = try? Archive(data: data, accessMode: .read) else { throw ImportError.invalidFormat }
+        guard let archive = try? Archive(data: data, accessMode: .read, pathEncoding: nil) else { throw ImportError.invalidFormat }
         var seen = Set<String>()
         var remaining = expandedBytes
         for entry in archive {
@@ -80,6 +80,11 @@ private final class WorkbookXMLBudget: NSObject, XMLParserDelegate {
                 qualifiedName: String?, attributes: [String: String]) {
         elements += 1
         depth += 1
+        if name == "c", let address = attributes["r"], !Self.isExcelCell(address) {
+            failure = .invalidFormat
+            parser.abortParsing()
+            return
+        }
         if name == "row" { rows += 1 }
         if cellDepth == nil && (name == "c" || name == "si") {
             cellDepth = depth
@@ -112,5 +117,17 @@ private final class WorkbookXMLBudget: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
         failure = .invalidFormat
         parser.abortParsing()
+    }
+
+    // XLSX 的坐标范围是 A1 ... XFD1048576。在 CoreXLSX 解码列号前验证。
+    private static func isExcelCell(_ address: String) -> Bool {
+        guard address.utf8.count <= 10 else { return false }
+        let letters = address.utf8.prefix { (65...90).contains($0) }
+        let digits = address.utf8.dropFirst(letters.count)
+        guard (1...3).contains(letters.count), !digits.isEmpty,
+              digits.allSatisfy({ (48...57).contains($0) }) else { return false }
+        let column = letters.reduce(0) { $0 * 26 + Int($1) - 64 }
+        let row = digits.reduce(0) { $0 * 10 + Int($1) - 48 }
+        return column <= 16_384 && (1...1_048_576).contains(row)
     }
 }

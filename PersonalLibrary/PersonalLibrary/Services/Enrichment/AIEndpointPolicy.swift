@@ -24,12 +24,13 @@ enum AIEndpointPolicyError: Error, Equatable, LocalizedError {
 enum PinnedHTTPPurpose {
     case aiEndpoint
     case publicCover
+    case selectedCover(referer: String, userAgent: String?)
     case catalogCover(CatalogCoverResource)
 
     var isCover: Bool {
         switch self {
         case .aiEndpoint: false
-        case .publicCover, .catalogCover: true
+        case .publicCover, .selectedCover, .catalogCover: true
         }
     }
 }
@@ -54,15 +55,33 @@ enum AIEndpointPolicy {
         guard endpoint.fragment == nil else {
             throw AIEndpointPolicyError.fragmentNotAllowed
         }
-        guard let host = endpoint.host?.lowercased(), !host.isEmpty else {
+        guard let host = hostName(of: endpoint), !host.isEmpty, host.first != "." else {
             throw AIEndpointPolicyError.missingHost
         }
-        if case .catalogCover = purpose, !CoverImageDomainPolicy.isAllowed(endpoint.absoluteString) {
+        if case .catalogCover(let resource) = purpose, !CoverImageDomainPolicy.allows(endpoint, resource: resource) {
             throw URLError(.unsupportedURL)
         }
         guard !isPrivateOrReserved(host) else {
             throw AIEndpointPolicyError.privateOrReservedHost
         }
+        if purpose.isCover {
+            let name = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard name != "localhost", !name.hasSuffix(".localhost"), !name.hasSuffix(".local") else {
+                throw AIEndpointPolicyError.privateOrReservedHost
+            }
+            var ipv4 = in_addr()
+            if inet_aton(name, &ipv4) == 1 {
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard inet_ntop(AF_INET, &ipv4, &buffer, socklen_t(buffer.count)) != nil,
+                      isPublicCoverAddress(String(cString: buffer)) else { throw AIEndpointPolicyError.privateOrReservedHost }
+            } else if name.contains(":"), !isPublicCoverAddress(name) {
+                throw AIEndpointPolicyError.privateOrReservedHost
+            }
+        }
+    }
+
+    static func hostName(of url: URL) -> String? {
+        url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
     }
 
     static func appending(_ path: String, to endpoint: URL) throws -> URL {
@@ -196,24 +215,13 @@ struct CatalogCoverHostResolver: AIHostAddressResolving {
     func resolve(_ host: String) async throws -> [String] {
         let addresses = try await system.resolve(host)
         guard !addresses.isEmpty, addresses.allSatisfy(AIEndpointPolicy.isVPNFakeIPv4),
-              Self.isOfficialCatalogHost(host.lowercased()) else { return addresses }
+              CoverImageDomainPolicy.isCatalogHost(host.lowercased()) else { return addresses }
         try Task.checkCancellation()
         let publicAddresses = try await publicDNS.resolve(host)
         try AIEndpointPolicy.validateResolvedAddresses(publicAddresses, for: host, purpose: .publicCover)
         return publicAddresses
     }
 
-    /// 仅向备用 DNS 查询已知书目服务及其固定格式的图片主机名。
-    /// 书目字段、图片路径和用户导入的任意子域名不进入 DNS 查询。
-    private static func isOfficialCatalogHost(_ host: String) -> Bool {
-        switch host {
-        case "book.douban.com", "covers.openlibrary.org", "books.google.com", "books.googleapis.com":
-            return true
-        default:
-            return host.wholeMatch(of: /^img[0-9]{1,2}\.doubanio\.com$/) != nil
-                || host.wholeMatch(of: /^img[0-9]{1,2}m[0-9]{1,2}\.ddimg\.cn$/) != nil
-        }
-    }
 }
 
 struct SystemAIHostResolver: AIHostAddressResolving {

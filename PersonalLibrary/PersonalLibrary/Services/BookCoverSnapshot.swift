@@ -39,7 +39,7 @@ struct BookCoverSnapshot: Hashable, Sendable {
     }
 
     var hasLocalCover: Bool {
-        data.map { !CoverImageProcessor.isUnreadableSmallCover($0) } ?? false
+        data.map(CoverImageProcessor.isUsableStoredCover) ?? false
     }
 
     var identity: BookDraft.Identity {
@@ -68,13 +68,17 @@ struct BookCoverSnapshot: Hashable, Sendable {
     @MainActor
     func lookupCover(for book: Book, matching requested: BookDraft.Identity? = nil,
                      using service: CoverFetchService = .shared) async -> CatalogCoverLookupResult {
-        guard !Task.isCancelled else { return .cancelled }
+        guard !isArchived, !Task.isCancelled, await Self.read(for: book) == self else { return .cancelled }
         let target = requested ?? identity
         let useStoredLinks = target == identity
-        let result = await service.lookupCover(
-            coverImageURL: useStoredLinks ? coverImageURL : nil, isbn: target.isbn,
-            doubanURL: useStoredLinks ? doubanURL : nil, title: target.title, author: target.author
-        )
+        let result = await EnrichmentRequestEligibility.$current.withValue({ @MainActor in
+            await Self.read(for: book) == self
+        }) {
+            await service.lookupCover(
+                coverImageURL: useStoredLinks ? coverImageURL : nil, isbn: target.isbn,
+                doubanURL: useStoredLinks ? doubanURL : nil, title: target.title, author: target.author
+            )
+        }
         guard !Task.isCancelled, await Self.read(for: book) == self, !Task.isCancelled else { return .cancelled }
         return result
     }

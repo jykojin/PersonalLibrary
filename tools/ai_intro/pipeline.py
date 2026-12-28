@@ -269,6 +269,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
     # 延迟导入，让前几步不依赖它
     from validate import duplicate_pks, normalize_indent, validate_intro
 
+    merged = WORKDIR / "merged.json"
+    # A previous successful run must not remain publishable after this one fails.
+    merged.unlink(missing_ok=True)
     manifest = json.loads((WORKDIR / "manifest.json").read_text(encoding="utf-8"))
     inputs = {
         m["batch_id"]: json.loads(
@@ -373,7 +376,6 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 }
             )
 
-    write_json(WORKDIR / "merged.json", accepted)
     write_json(
         WORKDIR / "merge_report.json",
         {
@@ -389,7 +391,13 @@ def cmd_merge(args: argparse.Namespace) -> int:
     print(f"打回 {len(rejected)} 条")
     if missing_batches:
         print(f"缺输出的批次 {len(missing_batches)} 个: {', '.join(missing_batches)}")
-    print(f"→ {WORKDIR / 'merged.json'} / {WORKDIR / 'merge_report.json'}")
+    if rejected or missing_batches:
+        print("合并未完成，请按 merge_report.json 修订后重试", file=sys.stderr)
+        return 1
+    staging = merged.with_suffix(".tmp")
+    write_json(staging, accepted)
+    staging.replace(merged)
+    print(f"→ {merged} / {WORKDIR / 'merge_report.json'}")
     return 0
 
 
@@ -837,87 +845,64 @@ def cmd_export_xlsx(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
-UNTOUCHED_COLUMNS = [
-    "ZTITLE",
-    "ZAUTHOR",
-    "ZBOOKDESCRIPTION",
-    "ZAUTHORDESCRIPTION",
-    "ZISBN",
-    "ZPUBLISHER",
-    "ZNOTES",
-    "ZSTATUS",
-    "ZISARCHIVED",
-    "ZRATING",
-    "ZCURRENTPAGE",
-    "ZTOTALPAGES",
-    "ZWEREADBOOKID",
-    "ZCOVERIMAGEDATA",
-]
+def sql_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def library_differences(conn: sqlite3.Connection) -> list[str]:
+    def schema(database: str) -> list[tuple]:
+        return [tuple(r) for r in conn.execute(
+            f"SELECT type, name, tbl_name, sql FROM {database}.sqlite_schema "
+            "WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name"
+        )]
+
+    original = schema("orig")
+    if schema("main") != original:
+        return ["书库结构不同"]
+    differences = []
+    for kind, name, _, _ in original:
+        if kind != "table":
+            continue
+        columns = [r["name"] for r in conn.execute("SELECT name FROM pragma_table_info(?)", (name,))
+                   if not (name == "ZBOOK" and r["name"] == "ZBOOKINTRODUCTION")]
+        fields = ", ".join(sql_identifier(c) for c in columns)
+        table = sql_identifier(name)
+
+        def values(database: str) -> str:
+            # Some relationship tables have no primary key. Preserve repeated rows too.
+            return f"SELECT {fields}, count(*) FROM {database}.{table} GROUP BY {fields}"
+
+        different = any(conn.execute(
+            f"SELECT 1 FROM ({values(first)} EXCEPT {values(second)}) LIMIT 1"
+        ).fetchone() for first, second in [("main", "orig"), ("orig", "main")])
+        if different:
+            differences.append(f"{name} 有简介之外的数据变更")
+    return differences
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    # 边车检查必须在**打开数据库之前**做：库是 WAL 模式，
-    # 连上去（哪怕只读）就会重新生成 -wal/-shm，放在后面查等于自己制造失败。
-    stale_sidecars = [
-        Path(str(args.db) + suffix).name
-        for suffix in ("-wal", "-shm")
-        if Path(str(args.db) + suffix).exists()
-        and Path(str(args.db) + suffix).stat().st_size > 0
-    ]
-
-    conn = connect(args.db, readonly=True)
-    conn.execute("ATTACH DATABASE ? AS orig", (f"file:{args.original}?mode=ro",))
-
-    failures: list[str] = []
-
-    counts = conn.execute(
-        "SELECT (SELECT COUNT(*) FROM ZBOOK), (SELECT COUNT(*) FROM orig.ZBOOK)"
-    ).fetchone()
-    if counts[0] != counts[1]:
-        failures.append(f"行数不一致: 成品 {counts[0]} vs 原始 {counts[1]}")
-    print(f"行数: 成品 {counts[0]}，原始 {counts[1]}")
-
-    for column in UNTOUCHED_COLUMNS:
-        diff = conn.execute(
-            f"""
-            SELECT COUNT(*) FROM ZBOOK w JOIN orig.ZBOOK o ON w.Z_PK = o.Z_PK
-            WHERE w.{column} IS NOT o.{column}
-            """
-        ).fetchone()[0]
-        if diff:
-            failures.append(f"{column} 有 {diff} 行被改动")
-        print(f"{column:24s} 差异 {diff} 行")
-
-    changed = conn.execute(
-        """
-        SELECT COUNT(*) FROM ZBOOK w JOIN orig.ZBOOK o ON w.Z_PK = o.Z_PK
-        WHERE w.ZBOOKINTRODUCTION IS NOT o.ZBOOKINTRODUCTION
-        """
-    ).fetchone()[0]
-    filled = conn.execute(
-        "SELECT COUNT(*) FROM ZBOOK WHERE ZBOOKINTRODUCTION IS NOT NULL AND ZBOOKINTRODUCTION <> ''"
-    ).fetchone()[0]
-    stats = conn.execute(
-        """
-        SELECT MIN(LENGTH(ZBOOKINTRODUCTION)), MAX(LENGTH(ZBOOKINTRODUCTION)),
-               CAST(AVG(LENGTH(ZBOOKINTRODUCTION)) AS INT)
-        FROM ZBOOK WHERE ZBOOKINTRODUCTION IS NOT NULL AND ZBOOKINTRODUCTION <> ''
-        """
-    ).fetchone()
-    conn.close()
-
-    print(f"ZBOOKINTRODUCTION 变更 {changed} 行；非空 {filled} 条")
-    print(f"新 AI介绍 字数: 最短 {stats[0]}，最长 {stats[1]}，平均 {stats[2]}")
-
-    for name in stale_sidecars:
-        failures.append(f"成品旁残留非空边车 {name}，恢复时会丢改动（先跑 checkpoint）")
-
+    # 只读打开 WAL 库也可能创建边车，因此先检查成品原本的状态。
+    failures = []
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(args.db) + suffix)
+        if sidecar.exists() and sidecar.stat().st_size > 0:
+            failures.append(f"成品旁残留非空边车 {sidecar.name}，请先运行 checkpoint")
+    try:
+        with closing(connect(args.db, readonly=True)) as conn:
+            conn.execute("ATTACH DATABASE ? AS orig", (args.original.resolve().as_uri() + "?mode=ro",))
+            conn.execute("BEGIN")
+            failures.extend(library_differences(conn))
+            changed = conn.execute(
+                "SELECT count(*) FROM main.ZBOOK w JOIN orig.ZBOOK o USING(Z_PK) "
+                "WHERE w.ZBOOKINTRODUCTION IS NOT o.ZBOOKINTRODUCTION"
+            ).fetchone()[0]
+            print(f"ZBOOKINTRODUCTION 变更 {changed} 行")
+    except (sqlite3.Error, OSError) as exc:
+        failures.append(str(exc))
     if failures:
-        print("\n校验失败:", file=sys.stderr)
-        for failure in failures:
-            print(f"  - {failure}", file=sys.stderr)
+        print("校验失败：" + "；".join(failures), file=sys.stderr)
         return 1
-    print("\n校验通过：只有 AI介绍 变了，无边车残留")
+    print("校验通过：业务表只有 AI介绍 可以不同，无边车残留")
     return 0
 
 

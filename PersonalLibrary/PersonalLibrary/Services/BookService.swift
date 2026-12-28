@@ -11,6 +11,17 @@ class BookService {
         self.modelContext = modelContext
     }
 
+    static func localAuthorDescription(for name: String, excluding bookID: PersistentIdentifier? = nil,
+                                       in context: ModelContext) -> String? {
+        guard BookIdentityMatcher.isKnownAuthor(name) else { return nil }
+        let request = FetchDescriptor<Book>(predicate: #Predicate { $0.author == name && $0.authorDescription != nil })
+        return (try? context.fetch(request))?
+            .filter { $0.persistentModelID != bookID }
+            .compactMap(\.authorDescription)
+            .filter { !Book.descriptionNeedsRefresh($0) }
+            .max { $0.count < $1.count }
+    }
+
     /// 通过 ISBN 搜索书籍信息
     /// 已通过 ISBNLookupService 在 AddBookView 中实现
     func lookupISBN(_ isbn: String) async throws -> Book? {
@@ -102,7 +113,7 @@ class BookService {
             let (data, response) = try await client.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse,
                   httpResponse.statusCode == 200 else { return nil }
-            return CoverImageProcessor.thumbnailData(from: data)  // 入口处压成缩略图，避免大图入库
+            return CoverImageProcessor.catalogThumbnail(from: data)
         } catch {
             return nil
         }
@@ -165,10 +176,11 @@ enum ISBNDuplicateChecker {
         // 仍没命中时，才做一次归一化兜底（处理库里存了连字符、而查询值是纯数字这类差异）。
         // 不设条数上限——正确性优先于这条冷路径的开销。
         if result.isEmpty {
+            let identity = BookIdentityMatcher.canonicalISBN(cleaned) ?? cleaned
             let all = (try? context.fetch(FetchDescriptor<Book>(predicate: #Predicate { $0.isbn != nil }))) ?? []
             result = all.filter { book in
                 guard matchesType(book), let bookISBN = book.isbn else { return false }
-                return cleanISBN(bookISBN) == cleaned
+                return (BookIdentityMatcher.canonicalISBN(bookISBN) ?? cleanISBN(bookISBN)) == identity
             }
         }
 

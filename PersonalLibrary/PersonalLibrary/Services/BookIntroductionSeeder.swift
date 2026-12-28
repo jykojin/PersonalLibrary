@@ -24,7 +24,7 @@ enum BookIntroductionSeeder {
 
     /// 按 微信读书ID → ISBN → 书名+作者 的顺序匹配已有书籍，把 `intro` 写进 `bookIntroduction`。
     ///
-    /// - 一个键命中多本时全部写入（库里本来就存在重复书，介绍内容相同）
+    /// - 仅对确认同版本的重复记录一起回填；冲突和歧义计入未匹配。
     /// - 只写 `bookIntroduction` 为空的书，不会盖掉后来手改的内容
     /// - 不调用 `save()`，由调用方决定何时落盘
     @discardableResult
@@ -36,12 +36,12 @@ enum BookIntroductionSeeder {
         // 一次 fetch 建三张索引，避免逐条查询
         var byWereadId: [String: [Book]] = [:]
         var byISBN: [String: [Book]] = [:]
-        var byTitleAuthor: [String: [Book]] = [:]
+        var byTitleAuthor: [TitleAuthor: [Book]] = [:]
         for book in books {
             if let key = normalized(book.wereadBookId) {
                 byWereadId[key, default: []].append(book)
             }
-            if let key = normalized(book.isbn) {
+            if let key = isbnKey(book.isbn) {
                 byISBN[key, default: []].append(book)
             }
             if let key = titleAuthorKey(title: book.title, author: book.author) {
@@ -53,15 +53,25 @@ enum BookIntroductionSeeder {
         var unmatched = 0
 
         for entry in entries {
-            let matched: [Book]
-            if let key = normalized(entry.wereadId), let hit = byWereadId[key] {
-                matched = hit
-            } else if let key = normalized(entry.isbn), let hit = byISBN[key] {
-                matched = hit
-            } else if let key = titleAuthorKey(title: entry.title, author: entry.author),
-                      let hit = byTitleAuthor[key] {
-                matched = hit
+            let isbn = isbnKey(entry.isbn)
+            let remoteID = normalized(entry.wereadId)
+            let candidates: [Book]
+            if let remoteID, let books = byWereadId[remoteID] {
+                candidates = books
+            } else if let isbn, let books = byISBN[isbn] {
+                candidates = books
+            } else if let key = titleAuthorKey(title: entry.title, author: entry.author) {
+                candidates = byTitleAuthor[key] ?? []
             } else {
+                candidates = []
+            }
+
+            let matched = candidates.filter { book in
+                if let isbn, let stored = isbnKey(book.isbn), isbn != stored { return false }
+                if let remoteID, let stored = normalized(book.wereadBookId), remoteID != stored { return false }
+                return true
+            }
+            guard !matched.isEmpty, representsOneEdition(matched) else {
                 unmatched += 1
                 continue
             }
@@ -81,8 +91,25 @@ enum BookIntroductionSeeder {
         return trimmed
     }
 
-    private static func titleAuthorKey(title: String?, author: String?) -> String? {
+    private static func isbnKey(_ value: String?) -> String? {
+        BookIdentityMatcher.canonicalISBN(value) ?? normalized(value)
+    }
+
+    private static func representsOneEdition(_ books: [Book]) -> Bool {
+        guard books.count > 1 else { return true }
+        let isbns = books.compactMap { isbnKey($0.isbn) }
+        let remoteIDs = books.compactMap { normalized($0.wereadBookId) }
+        guard Set(isbns).count <= 1, Set(remoteIDs).count <= 1 else { return false }
+        return isbns.count == books.count || remoteIDs.count == books.count
+    }
+
+    private struct TitleAuthor: Hashable {
+        let title: String
+        let author: String
+    }
+
+    private static func titleAuthorKey(title: String?, author: String?) -> TitleAuthor? {
         guard let title = normalized(title) else { return nil }
-        return "\(title)|\(normalized(author) ?? "")"
+        return TitleAuthor(title: title, author: normalized(author) ?? "")
     }
 }

@@ -4,6 +4,18 @@ import Testing
 
 @Suite("AI Config Tests")
 struct AIConfigTests {
+    @Test("运行中的补全在切换 AI 平台后停止向旧平台开始新请求")
+    func runningEnrichmentStopsAfterChangingPlatform() async {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let store = AIConfigStore(defaults: defaults, secretStore: InMemoryAISecretStore())
+        #expect(store.save(AIPlatformPreset.bailian.defaultConfig(apiKey: "example")))
+        let previous = EnrichmentCoordinator.live(configStore: store,
+            aiResolver: StubAIHostResolver(addresses: ["93.184.216.34"]), aiTransport: SuccessfulAIPinnedHTTPTransport())
+        #expect(store.save(AIPlatformPreset.deepSeek.defaultConfig(apiKey: "new-example")))
+        let result = await previous.enrich(BookDraft(title: "样本", author: "作者"), mode: .aiIntroductionOnly,
+                                           localAuthorDescription: nil)
+        #expect(result.aiStatus == .cancelled)
+    }
     @Test("百炼默认 endpoint、推荐模型和联网策略可直接使用")
     func bailianDefaults() {
         let config = AIPlatformPreset.bailian.defaultConfig(apiKey: "test-key")

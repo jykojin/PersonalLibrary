@@ -2,7 +2,12 @@ import SwiftUI
 import SwiftData
 
 struct BookDetailView: View {
-    @Bindable var book: Book
+    @State private var session: BookDetailSession
+    private var book: Book { session.book }
+
+    init(book: Book) {
+        _session = State(initialValue: BookDetailSession(book: book))
+    }
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
     @State private var showingAddRecord = false
@@ -12,7 +17,7 @@ struct BookDetailView: View {
     @State private var coverRevision = 0
     @State private var displayedCover: BookCoverSnapshot?
     @State private var clearedCover: BookCoverSnapshot?
-    @State private var notesNeedSave = false
+    @State private var detailSaveError: String?
     @State private var notesSaveFailed = false
     @State private var saveTask: Task<Void, Never>?
 
@@ -73,11 +78,8 @@ struct BookDetailView: View {
                         // 阅读状态
                         ForEach(ReadingStatus.allCases, id: \.self) { status in
                             Button {
-                                book.status = status
-                                book.statusChangedDate = Date()
-                                if status == .finished {
-                                    book.finishedDate = Date()
-                                }
+                                session.newStatus = (status, .now)
+                                _ = saveDetail()
                             } label: {
                                 if book.status == status {
                                     Label(status.rawValue, systemImage: "checkmark")
@@ -93,7 +95,8 @@ struct BookDetailView: View {
                         Menu("评分") {
                             ForEach(1...5, id: \.self) { stars in
                                 Button {
-                                    book.rating = stars
+                                    session.rating = .set(stars)
+                                    _ = saveDetail()
                                 } label: {
                                     if book.rating == stars {
                                         Label(String(repeating: "★", count: stars), systemImage: "checkmark")
@@ -103,7 +106,8 @@ struct BookDetailView: View {
                                 }
                             }
                             Button("清除评分") {
-                                book.rating = nil
+                                session.rating = .set(nil)
+                                _ = saveDetail()
                             }
                         }
 
@@ -122,22 +126,27 @@ struct BookDetailView: View {
         }
         .sheet(isPresented: $showingEditBook) {
             EditBookView(book: book)
+                .modelContext(session.context ?? modelContext)
         }
-        .onChange(of: showingEditBook) { _, _ in coverRevision += 1 }
+        .onChange(of: showingEditBook) { _, editing in
+            if !editing { try? session.reload(in: modelContext.container) }
+            coverRevision += 1
+        }
         .onBookCoverChange(book) { coverRevision += 1 }
         .sheet(isPresented: $showingAddRecord) {
-            AddReadingRecordView(book: book)
+            AddReadingRecordView(session: session)
         }
         .alert("取消收藏", isPresented: $showArchiveAlert) {
             Button("取消收藏", role: .destructive) {
-                book.isArchived = true
-                try? modelContext.save()
-                dismiss()
+                if saveDetail(archive: true) { dismiss() }
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text("取消收藏后，此书将不再显示在藏书列表中。\n你可以通过高级搜索找回并恢复收藏。")
         }
+        .alert("图书修改未保存", isPresented: Binding(get: { detailSaveError != nil }, set: { if !$0 { detailSaveError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(detailSaveError ?? "") }
         .task(id: coverRevision) {
             if !showingEditBook { await loadCover() }
         }
@@ -182,7 +191,7 @@ struct BookDetailView: View {
                                 .font(.caption)
                         }
                         if let date = book.publishDate {
-                            Label(Self.publishDateFormatter.string(from: date), systemImage: "calendar")
+                            Label(String(PublicationDateParser.format(date).prefix(7)), systemImage: "calendar")
                                 .font(.caption)
                         }
                     }
@@ -253,13 +262,13 @@ struct BookDetailView: View {
             Text("备注")
                 .font(.headline)
 
-            TextEditor(text: Binding(get: { book.notes ?? "" }, set: updateNotes))
+            TextEditor(text: Binding(get: { displayedNotes }, set: updateNotes))
                 .frame(minHeight: 80, maxHeight: 200)
                 .padding(8)
                 .background(Color(.systemGray6))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(alignment: .topTrailing) {
-                    Text("\(book.notes?.count ?? 0) 字")
+                    Text("\(displayedNotes.count) 字")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(8)
@@ -273,7 +282,7 @@ struct BookDetailView: View {
                 Button("备注保存失败，点此重试") { saveNotesIfNeeded() }
                     .font(.caption)
             }
-            if book.notes?.isEmpty != false {
+            if displayedNotes.isEmpty {
                 Text("点击上方输入备注...")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
@@ -284,10 +293,22 @@ struct BookDetailView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
+    private var displayedNotes: String { session.notes ?? book.notes ?? "" }
+
+    private func saveDetail(archive: Bool = false) -> Bool {
+        do {
+            try session.save(archive: archive, in: modelContext.container)
+            notesSaveFailed = false
+            return true
+        } catch {
+            detailSaveError = error.localizedDescription
+            return false
+        }
+    }
+
     private func updateNotes(_ text: String) {
-        guard text != book.notes ?? "" else { return }
-        book.notes = text.isEmpty ? nil : text
-        notesNeedSave = true
+        guard text != displayedNotes else { return }
+        session.notes = text
         saveTask?.cancel()
         saveTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(800))
@@ -297,10 +318,9 @@ struct BookDetailView: View {
     }
 
     private func saveNotesIfNeeded() {
-        guard notesNeedSave else { return }
+        guard session.notes != nil else { return }
         do {
-            try modelContext.save()
-            notesNeedSave = false
+            try session.save(in: modelContext.container)
             notesSaveFailed = false
         } catch {
             notesSaveFailed = true
@@ -359,12 +379,6 @@ struct BookDetailView: View {
     }
 
     // MARK: - Formatters
-
-    private static let publishDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM"
-        return f
-    }()
 
     private static let addedDateFormatter: DateFormatter = {
         let f = DateFormatter()

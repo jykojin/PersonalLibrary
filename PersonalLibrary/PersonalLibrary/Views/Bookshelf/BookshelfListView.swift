@@ -10,6 +10,7 @@ struct BookshelfListView: View {
     @State private var shelfToEdit: Bookshelf?
     @State private var shelfToDelete: Bookshelf?
     @State private var showDeleteAlert = false
+    @State private var deleteError: String?
 
     /// 有效书籍（排除已归档/逻辑删除）
     private var activeBooks: [Book] {
@@ -18,7 +19,7 @@ struct BookshelfListView: View {
 
     /// 微信读书虚拟书架的书籍（按 wereadBookId 判断，最可靠）
     private var weReadBooks: [Book] {
-        activeBooks.filter { $0.wereadBookId != nil }
+        LibraryShelfScope.weRead.members(in: allBooks, shelves: [])
     }
 
     /// 是否有微信读书书籍
@@ -65,6 +66,9 @@ struct BookshelfListView: View {
             .sheet(item: $shelfToEdit) { shelf in
                 EditBookshelfView(shelf: shelf)
             }
+            .alert("删除失败", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(deleteError ?? "") }
             .alert("删除书架", isPresented: $showDeleteAlert) {
                 Button("仅删除书架", role: .destructive) {
                     deleteShelf(withBooks: false)
@@ -77,7 +81,7 @@ struct BookshelfListView: View {
                 }
             } message: {
                 if let shelf = shelfToDelete {
-                    Text("书架「\(shelf.name)」中有 \(shelf.books?.count ?? 0) 本书。\n要一起删除这些图书吗？")
+                    Text("书架「\(shelf.name)」中共 \(shelf.books?.count ?? 0) 本书（含已归档）。\n要一起删除这些图书吗？")
                 }
             }
             .overlay {
@@ -160,8 +164,8 @@ struct BookshelfListView: View {
                 .padding(.horizontal)
 
             VStack(spacing: 10) {
-                ForEach(bookshelves.filter { $0.name != "微信读书" }) { shelf in
-                    let shelfBooks = activeBooks.filter { $0.bookshelf?.persistentModelID == shelf.persistentModelID }
+                ForEach(bookshelves) { shelf in
+                    let shelfBooks = shelf.activeBooks
                     NavigationLink(destination: BookshelfDetailView(shelf: shelf)) {
                         ShelfCard(
                             name: shelf.name,
@@ -231,37 +235,12 @@ struct BookshelfListView: View {
     }
 
     private func deleteShelf(withBooks: Bool) {
-        guard let shelf = shelfToDelete else { return }
-        let shelfID = shelf.persistentModelID
-        let bookIDs = (shelf.books ?? []).map(\.persistentModelID)
-        let container = modelContext.container
-
+        guard let id = shelfToDelete?.persistentModelID else { return }
         shelfToDelete = nil
-
+        let container = modelContext.container
         Task {
-            await Task.detached(priority: .userInitiated) {
-                let bgContext = ModelContext(container)
-                bgContext.autosaveEnabled = false
-
-                if withBooks {
-                    for id in bookIDs {
-                        if let book = bgContext.model(for: id) as? Book {
-                            bgContext.delete(book)
-                        }
-                    }
-                } else {
-                    for id in bookIDs {
-                        if let book = bgContext.model(for: id) as? Book {
-                            book.bookshelf = nil
-                        }
-                    }
-                }
-
-                if let shelfObj = bgContext.model(for: shelfID) as? Bookshelf {
-                    bgContext.delete(shelfObj)
-                }
-                try? bgContext.save()
-            }.value
+            do { try await Task.detached { try Bookshelf.remove(id, includingBooks: withBooks, in: container) }.value }
+            catch { deleteError = error.localizedDescription }
         }
     }
 }
@@ -321,9 +300,11 @@ struct ShelfCard: View {
 // MARK: - 书架详情（真实书架）
 
 struct BookshelfDetailView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     let shelf: Bookshelf
     @State private var showDeleteAlert = false
+    @State private var deleteError: String?
     @State private var bookForQuickTag: Book?
     @State private var bookForRating: Book?
 
@@ -336,7 +317,7 @@ struct BookshelfDetailView: View {
     @State private var showRatingSheet = false
 
     private var books: [Book] {
-        (shelf.books ?? []).sorted { $0.addedDate > $1.addedDate }
+        shelf.activeBooks.sorted { $0.addedDate > $1.addedDate }
     }
 
     private var selectedBookObjects: [Book] {
@@ -421,6 +402,9 @@ struct BookshelfDetailView: View {
                 }
             }
         }
+        .alert("删除失败", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(deleteError ?? "") }
         .alert("删除书架", isPresented: $showDeleteAlert) {
             Button("仅删除书架", role: .destructive) {
                 deleteShelf(withBooks: false)
@@ -430,7 +414,7 @@ struct BookshelfDetailView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("书架「\(shelf.name)」中有 \(books.count) 本书。\n要一起删除这些图书吗？")
+            Text("书架「\(shelf.name)」中共 \(shelf.books?.count ?? 0) 本书（含已归档）。\n要一起删除这些图书吗？")
         }
         .sheet(item: $bookForQuickTag) { book in
             QuickTagView(book: book)
@@ -491,34 +475,13 @@ struct BookshelfDetailView: View {
     }
 
     private func deleteShelf(withBooks: Bool) {
-        let shelfID = shelf.persistentModelID
-        let bookIDs = books.map(\.persistentModelID)
+        let id = shelf.persistentModelID
         let container = modelContext.container
-
         Task {
-            await Task.detached(priority: .userInitiated) {
-                let bgContext = ModelContext(container)
-                bgContext.autosaveEnabled = false
-
-                if withBooks {
-                    for id in bookIDs {
-                        if let book = bgContext.model(for: id) as? Book {
-                            bgContext.delete(book)
-                        }
-                    }
-                } else {
-                    for id in bookIDs {
-                        if let book = bgContext.model(for: id) as? Book {
-                            book.bookshelf = nil
-                        }
-                    }
-                }
-
-                if let shelfObj = bgContext.model(for: shelfID) as? Bookshelf {
-                    bgContext.delete(shelfObj)
-                }
-                try? bgContext.save()
-            }.value
+            do {
+                try await Task.detached { try Bookshelf.remove(id, includingBooks: withBooks, in: container) }.value
+                dismiss()
+            } catch { deleteError = error.localizedDescription }
         }
     }
 }
@@ -538,9 +501,7 @@ struct WeReadShelfDetailView: View {
     @State private var showRatingSheet = false
 
     private var weReadBooks: [Book] {
-        allBooks.filter { book in
-            !book.isArchived && book.tags?.contains(where: { $0.name == "微信读书" }) == true
-        }.sorted { $0.addedDate > $1.addedDate }
+        LibraryShelfScope.weRead.members(in: allBooks, shelves: []).sorted { $0.addedDate > $1.addedDate }
     }
 
     private var selectedBookObjects: [Book] {

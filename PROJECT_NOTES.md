@@ -2,7 +2,7 @@
 
 > 本文是面向开发者（及 AI 协作）的**知识沉淀**：当前功能全景、架构、关键设计决策与踩坑、版本演进。
 > 与其它文档分工：`README.md` 对外介绍、`SETUP.md` 建工程步骤、`CLAUDE.md` 协作纪律与权限。**本文不重复这些，只记"为什么这么做 / 坑在哪"。**
-> 最后更新于 2026-12-27（v0.721）。第 6 节的早期里程碑沿用标签重排前的开发编号，正式版本以 Git 标签为准（见 `7f7183e`）。
+> 最后更新于 2026-12-28（v0.722）。第 6 节的早期里程碑沿用标签重排前的开发编号，正式版本以 Git 标签为准（见 `7f7183e`）。
 
 ---
 
@@ -12,6 +12,8 @@
 
 - **iPhone 14 Plus 是测试机**，后续测试包安装、问题复现和真机回归默认使用这台设备。
 - **iPhone 18 Pro 是生产环境**，承载日常使用的正式书库。
+
+**v0.722（构建 1）** 收录了 v0.721 测试构建 2 的修复，覆盖阅读记录并发保存、书目版本识别、微信跨设备去重和导入边界。0.722 发布版已通过 841 项 iOS 全量回归和 75 项 Python 测试。iPhone 14 Plus 已覆盖安装并回读为 0.721 构建 2；锁屏时无法启动。 [修复与回归记录](docs/reviews/2026-12-28-v0721-handoff.md)
 
 **v0.721（构建 1）** 扫码录入独立于「智能数据补全方式」，AI 可用时自动接续补全。iPhone 14 Plus 已通过 20 项扫码相关回归测试。
 
@@ -37,13 +39,13 @@
 
 **最终实机核验。** 14 Plus 冷启动正式包，等待 40 秒并确认藏书首页出现后，从 App 实际打开的数据库回读。图书共 2,975 本（在藏 2,914 本、已归档 61 本），有 13 个书架、436 个标签、2 条阅读记录，2,967 本带本地封面。SQLite 完整性检查通过，书库各业务表的字段、书与标签的关联及全部 23 个外置封面文件均与 18 Pro 的快照一致。
 
-**微信读书跨设备去重仍待处理。** 迁入后，14 Plus 原先开启的自动同步按本机连接标识重新导入了 534 本书。这些书的微信书 ID 在源库中均已存在，书目一度增至 3,509 本。直接改偏好文件后，iOS 仍使用缓存的旧值。最终用临时维护包通过 `UserDefaults` 关闭「微信读书同步 → 自动同步」，装回 0.71 正式包，再次恢复源库并完成上述核验。后续若要重新开启，需先验证跨设备恢复后首次同步的去重行为，同时保留不同微信账号的资料隔离。 [同步实现](PersonalLibrary/PersonalLibrary/Services/WeReadSyncService.swift)
+**v0.71 迁移时的微信读书重复导入。** 迁入后，14 Plus 原先开启的自动同步按本机连接标识重新导入了 534 本书。这些书的微信书 ID 在源库中均已存在，书目一度增至 3,509 本。直接改偏好文件后，iOS 仍使用缓存的旧值。最终用临时维护包通过 `UserDefaults` 关闭「微信读书同步 → 自动同步」，装回 0.71 正式包，再次恢复源库并完成上述核验。测试构建 2 可识别两台设备上已核实的同一读者。来自旧设备、只有随机连接标识的记录会进入归属待确认清单。若原设备仍保留登录，先在原设备同步，再重新备份并恢复。 [同步实现](PersonalLibrary/PersonalLibrary/Services/WeReadSyncService.swift)
 
 **回退备份。** 14 Plus 迁移前的完整书库保存在「文件 → 我的 iPhone → 私人图书馆 → Backups」下的 `PersonalLibrary_14Plus_迁移前_20261227_202503.plbackup`。迁移时，`devicectl device copy to` 将作为单文件目标的 `Documents/Backups` 目录替换成了文件。已用 12 月 15 日从同一台 14 Plus 留存的副本恢复 7 份历史备份及 8 个 SQLite WAL 文件，并逐个核对 SHA-256。加上本次回退备份和 18 Pro 当日的两份备份，最终从 14 Plus 回读的 18 个文件均通过校验。后续向设备复制单个备份时，目标路径应写全至 `.plbackup` 文件名。
 
 ### 新书从录入到补全
 
-| 用户操作 | v0.721 行为 |
+| 用户操作 | v0.722 行为 |
 | --- | --- |
 | 扫条码 | 遇到相同 ISBN 与载体时直接打开已有详情，保存时也执行此检查。未命中时继续查询。依次查豆瓣、当当、Open Library、Google Books、Goodreads，第一条 ISBN 匹配的记录即结束网站查询，有封面地址便尝试下载。扫码独立于「智能数据补全方式」。AI 配置可用时，扫码流程随后自动开始一次「书目和简介」，网站查无记录也可按 ISBN 继续。 [ISBN 查询](PersonalLibrary/PersonalLibrary/Services/ISBNLookupService.swift) · [表单取图与合并](PersonalLibrary/PersonalLibrary/Views/Books/AddBookISBNForm.swift) |
 | 手填书名、作者或 ISBN | 有书名或 ISBN 即可手动启动补全。手输 ISBN 后点「查询书籍信息」会查上述五站，再由用户决定何时调用 AI。 |
@@ -233,6 +235,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ## 6. 版本演进时间线（按里程碑）
 
+- **v0.722（2026-12-28）** 修复跨上下文保存阅读记录、微信书库归属和阅读时长累加，补齐 Excel 往返、封面请求与备份恢复边界。 [修复与回归](docs/reviews/2026-12-28-v0721-handoff.md)
 - **v0.721（2026-12-27）** 恢复扫码查书后按 AI 可用性接续补全。手动补全与批量工具仍使用设置中的方式。
 - **v0.72（2026-12-27）** 新增与编辑统一补全入口，批量执行分为纸质书和电子书。组合批次按各阶段完成标记续查，ISBN 查重兼容不同载体混用带连字符和纯数字的写法。
 
@@ -292,7 +295,7 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 
 ---
 
-## 9. 修复追踪表（v0.59–v0.721，2026-08-09 ~ 12-27）
+## 9. 修复追踪表（v0.59–v0.722，2026-08-09 ~ 12-28）
 
 记录各版本集中排查的问题。每行给出 **症状 → 版本 → commit → 根因 → 防护测试**，
 细节见第 4 节对应小节。查历史时从这张表入手，比翻 git log 快。
@@ -330,6 +333,8 @@ iOS 个人藏书管理 + 阅读进度跟踪 App。SwiftUI + SwiftData，iOS 17+�
 | 28 | 手选封面时长按空白处误选站点图标 | v0.71 | `6764d4e` | 旧逻辑从命中元素的整个子树取首图，命中页面容器时也会取图 | `picksOnlyThePressedSearchImage`、`bingImageSearch` | [封面搜索回归](PersonalLibrary/PersonalLibraryTests/PersonalLibraryTests.swift) |
 | 29 | 另一载体精确命中 ISBN 后漏判本载体 | v0.72 | `v0.72` | 精确查询在载体筛选前结束兜底查找 | `mixedISBNFormatsFindRequestedEdition` | [ISBN 去重](PersonalLibrary/PersonalLibrary/Services/BookService.swift) |
 | 30 | 从传统切到组合后未补 AI 缺项 | v0.72 | `v0.72` | 传统与 AI 阶段共用候选门槛 | `combinedResumesAfterTraditional` | [批量策略](PersonalLibrary/PersonalLibrary/Services/Enrichment/EnrichmentPolicies.swift) |
+| 31 | 在旧详情页保存阅读记录覆盖已同步的资料 | v0.722 | `v0.722` | 旧上下文写回了整本书的快照 | `keepsConcurrentBookChanges` | [阅读记录回归](PersonalLibrary/PersonalLibraryTests/ReadingRecordEntryTests.swift) |
+| 32 | 导入极大阅读和听书时长时退出 | v0.722 | `v0.722` | 两段秒数在转为时长前相加可能超过整数范围 | `importedDurationUsesNonnegativeComponents` | [微信导入回归](PersonalLibrary/PersonalLibraryTests/WeReadAIEnrichmentTests.swift) |
 
 2026-09-26《南怀瑾的最后100天》补充截图后已复现上述两个来源误报；AI 成功空事实结果改为“已匹配，暂无可补全字段”。抓取的豆瓣页没有出版日期、页数和定价，Goodreads 结构化页数为 0；不把来源缺字段归咎于日期解析。随后通过手机内只读诊断复现并修复检索方向及来源绑定，两次真实调用均返回日期与人民币定价（见 6.16）；模型页数 376 与另一书店 356 的差异仍需实书核实。Open Library TLS 失败仍按可重试处理。
 

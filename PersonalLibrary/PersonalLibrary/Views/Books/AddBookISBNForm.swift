@@ -192,7 +192,8 @@ final class AddBookISBNForm {
             merge(\.bookDescription, result.bookDescription)
             if let description = result.authorDescription, !description.isEmpty {
                 merge(\.authorDescription, description)
-            } else if fields.authorDescription.isEmpty && fields.authorDescription == initial.authorDescription {
+            } else if BookIdentityMatcher.isKnownAuthor(next.author), fields.authorDescription.isEmpty,
+                      fields.authorDescription == initial.authorDescription {
                 merge(\.authorDescription, localAuthorDescription(next.author))
             }
             if fields.doubanURL == initial.doubanURL, let url = result.doubanURL {

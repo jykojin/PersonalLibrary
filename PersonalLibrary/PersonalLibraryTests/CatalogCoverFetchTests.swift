@@ -8,6 +8,52 @@ import SwiftUI
 @Suite("列表和启动时的封面读取")
 @MainActor
 struct CatalogCoverFetchTests {
+    @Test("归档列表的缺失封面保持本地显示")
+    func archivedRowSkipsCatalog() async throws {
+        let book = Book(title: "归档样本", author: "作者", coverImageURL: "https://img1.doubanio.com/cover.jpg")
+        book.isArchived = true
+        let snapshot = try #require(await BookCoverSnapshot.read(for: book))
+        let server = CatalogFixtureServer([:])
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: server, waitForDouban: {})
+        _ = await snapshot.lookupCover(for: book, using: service)
+        #expect(await server.visits.isEmpty)
+    }
+
+    @Test("目录首跳期间归档的书不继续访问图片重定向或书名搜索", arguments: [false, true])
+    func archiveDuringCoverRequest(startsInBackground: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try StorageManager.openDiskContainer(at: root.appendingPathComponent("PersonalLibrary.store"), cloud: .none)
+        let first = "https://img1.doubanio.com/first.jpg"
+        let next = "https://img2.doubanio.com/next.jpg"
+        let book = Book(title: "合成书目", author: "作者", coverImageURL: first)
+        library.mainContext.insert(book)
+        try library.mainContext.save()
+        let server = CatalogFixtureServer([first: .redirect(next), next: .body(makeCover())]) {
+            book.isArchived = true
+            do { try library.mainContext.save() } catch { Issue.record(error) }
+        }
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: server, waitForDouban: {})
+        if startsInBackground {
+            let target = try #require(StartupCoverTarget(book))
+            #expect(await target.download(in: library, using: service) == false)
+        } else {
+            let snapshot = try #require(await BookCoverSnapshot.read(for: book))
+            #expect(await snapshot.lookupCover(for: book, using: service) == .cancelled)
+        }
+        #expect(await server.visits.map(\.url) == [first])
+    }
+
+    @Test("书单的目录路由不包含通用文件存储，换站时仍检查目的地")
+    func automaticCatalogRoutes() async {
+        let direct = "https://img1.doubanio.com/cover.jpg"
+        let storage = "https://storage.googleapis.com/sample-catalog/demo.jpg"
+        let server = CatalogFixtureServer([direct: .redirect(storage), storage: .body(makeCover())])
+        let service = CoverFetchService(hostResolver: CatalogFixtureDNS(), transport: server, waitForDouban: {})
+        _ = await service.lookupCover(coverImageURL: storage, isbn: nil, doubanURL: nil, title: nil, author: nil)
+        _ = await service.lookupCover(coverImageURL: direct, isbn: nil, doubanURL: nil, title: nil, author: nil)
+        #expect(await server.visits.map(\.url) == [direct])
+    }
     enum StartupEdit: CaseIterable { case archive, title, author, isbn, doubanURL, coverURL, photo, deletion, none }
 
     @Test("排队后归档的书跳过后台封面请求")

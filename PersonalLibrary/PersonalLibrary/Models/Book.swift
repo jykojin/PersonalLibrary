@@ -136,10 +136,28 @@ final class Book {
         self.addedDate = Date()
     }
 
+    /// 书单将多个作者或出版社存为一列；同一条目在一本书中只计一次。
+    static func bibliographicNames(in value: String?) -> [String] {
+        var seen = Set<String>()
+        return (value ?? "").components(separatedBy: CharacterSet(charactersIn: ",，;/；／"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    func setManualStatus(_ newStatus: ReadingStatus, at date: Date = .now) {
+        if status != newStatus || statusChangedDate == nil {
+            status = newStatus
+            statusChangedDate = date
+        }
+        if newStatus == .finished && finishedDate == nil {
+            finishedDate = statusChangedDate ?? date
+        }
+    }
+
     /// 是否有有效封面数据（externalStorage 可能返回空 Data 而非 nil）
     var hasCoverData: Bool {
         guard let data = coverImageData else { return false }
-        return !CoverImageProcessor.isUnreadableSmallCover(data)
+        return CoverImageProcessor.isUsableStoredCover(data)
     }
 
     /// 阅读进度百分比 (0.0 ~ 1.0)
@@ -174,14 +192,7 @@ final class Book {
             || (authorDescription ?? "").contains(Self.collapsedIntroMarker)
     }
 
-    /// 是否需要外部源数据补全（缺出版社/页数/定价/出版日期/简介/作者简介任一；
-    /// 简介被豆瓣折叠版截断也算"缺"）
     var needsEnrichment: Bool {
-        let missingPublisher = publisher == nil || publisher?.isEmpty == true
-        let missingPages = totalPages == 0
-        let missingPrice = price == nil || price?.isEmpty == true
-        let missingPublishDate = publishDate == nil
-        return missingPublisher || missingPages || missingPrice || missingPublishDate
-            || needsBookDescriptionRefresh || needsAuthorDescriptionRefresh
+        !BookDraft(book: self).missingBibliographicFields.isEmpty
     }
 }

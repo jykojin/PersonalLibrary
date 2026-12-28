@@ -1,7 +1,7 @@
 # PersonalLibrary (私人图书馆)
 
 > iOS 个人图书管理应用，帮助你追踪纸质书、电子书和有声书的收藏和阅读进度。
-> 当前发布版本为 **v0.721**。 [开发交接与待办](PROJECT_NOTES.md#当前交接)
+> 当前发布版本为 **v0.722**。 [开发交接与待办](PROJECT_NOTES.md#当前交接)
 
 ## 功能特性
 
@@ -16,7 +16,7 @@
 
 ### 微信读书集成
 - **两种连接方式** — Web 扫码登录 / Skill API Key
-- **手选导入** — 只导入勾选的书，全库同步有独立开关
+- **手选导入** — 登录后可选择书目。筛选电子书或有声书时，「全选」只改变当前可见书目。全库同步需单独启动或开启自动同步。
 - **增量同步** — 自动检查更新，只补全缺失字段
 - **AI简介** — 同步时自动为缺失的书生成 AI简介；微信平台书不额外抓取普通网页，用户导入书复用完整补全链
 - **进度同步** — 阅读时长、TTS 时长、完成日期、开始日期
@@ -45,7 +45,7 @@
 
 ### 数据安全
 - **数据库备份/恢复** — 分享单个含本地封面的 SwiftData 快照，校验后在下次启动恢复，兼容旧版数据库备份
-- **Excel 导入导出** — XLSX 格式，含微信读书元数据字段；出版日期兼容年/年月/完整日期、点号、斜杠、中文年月日和英文月份等常见格式
+- **Excel 导入导出** — XLSX 书单保留出版月日和微信读书信息。旧书单可继续使用「出版年份」；同时含有「出版日期」时优先使用有效的完整日期。
 - **iCloud 同步** — 设置显示实际存储位置。默认构建使用本地书库，具备 CloudKit 签名权限的构建才提供同步选项
 - **应用日志** — 默认只记录警告和错误，导出的诊断日志隐藏书名、账号等动态内容
 
@@ -130,17 +130,26 @@ cp Config.xcconfig.example Config.xcconfig
 # 3. 生成 Xcode 项目（.xcodeproj 是生成产物，不在仓库中）
 xcodegen generate
 
-# 4. 构建（模拟器）
+# 4. 构建（自动选择与当前工程兼容的 iPhone 模拟器）
+simulator_id=$(../tools/ios-simulator-id.sh)
 xcodebuild -scheme PersonalLibrary \
   -project PersonalLibrary.xcodeproj \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
+  -onlyUsePackageVersionsFromResolvedFile -destination "id=$simulator_id" \
   -derivedDataPath /tmp/PersonalLibrary-DerivedData build
 
 # 5. 运行测试
 xcodebuild -scheme PersonalLibrary \
   -project PersonalLibrary.xcodeproj \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
+  -onlyUsePackageVersionsFromResolvedFile -destination "id=$simulator_id" \
   -derivedDataPath /tmp/PersonalLibrary-DerivedData test
+```
+
+常规测试使用本地样本验证书目解析、封面与网络请求。单独运行供应商实网测试可用以下命令。
+
+```bash
+TEST_RUNNER_PL_LIVE_CONTRACTS=1 xcodebuild -project PersonalLibrary.xcodeproj \
+  -scheme PersonalLibrary -onlyUsePackageVersionsFromResolvedFile -destination "id=$simulator_id" \
+  -only-testing:PersonalLibraryTests/ExternalAPIContractTests test
 ```
 
 生成后可直接用 Xcode 打开 `PersonalLibrary.xcodeproj`。本机若还保留历史工程（例如 `PersonalLibrary 2.xcodeproj`），命令行构建和测试必须显式传入上面的 `-project PersonalLibrary.xcodeproj`，避免选中旧工程。
@@ -153,6 +162,8 @@ xcodebuild -scheme PersonalLibrary \
 - 发布前还需更新版本里程碑、修复追踪和下一版标签指针。 [发布步骤](CLAUDE.md#versioning)
 
 ## 测试
+
+v0.722 在 iOS 27.3 模拟器通过 834 项单元与集成测试、7 项 UI 测试，零失败、零跳过。Python 工具的 75 项测试与 Ruff 检查通过。 [v0.722 回归与交接](docs/reviews/2026-12-28-v0721-handoff.md)
 
 v0.72 在 iPhone 14 Plus 通过 801 项单元与集成测试和 7 项 UI 测试。 [v0.72 发布交接](docs/reviews/2026-12-27-v072-handoff.md)
 

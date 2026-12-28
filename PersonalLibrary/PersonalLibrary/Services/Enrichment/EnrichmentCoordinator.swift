@@ -1,5 +1,16 @@
 import Foundation
 
+/// Eligibility belongs to one book operation. Child requests and retries inherit it.
+enum EnrichmentRequestEligibility {
+    @TaskLocal static var current: (@Sendable () async -> Bool)?
+
+    static func check() async throws {
+        try Task.checkCancellation()
+        if await current?() == false { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+}
+
 protocol BookEnriching: Sendable {
     func enrich(
         _ draft: BookDraft,
@@ -21,12 +32,16 @@ struct EnrichmentCoordinator: BookEnriching, Sendable {
 
     static func live(
         configStore: AIConfigStore = .shared,
+        aiResolver: any AIHostAddressResolving = SystemAIHostResolver(),
+        aiTransport: any AIPinnedHTTPTransport = NetworkPinnedHTTPTransport(),
         onVerifiedFacts: VerifiedBookFactsHandler? = nil,
         onProgress: EnrichmentProgressHandler? = nil
     ) -> EnrichmentCoordinator {
-        let config = configStore.load()
+        let (config, revision) = configStore.snapshot()
         let aiEnricher: (any AIEnriching)? = config.isAvailable
-            ? AIEnrichmentService(client: OpenAICompatibleAIClient(), config: config, onVerifiedFacts: onVerifiedFacts, onProgress: onProgress)
+            ? AIEnrichmentService(client: OpenAICompatibleAIClient(httpClient: SecureAIHTTPDataClient(
+                hostResolver: aiResolver, transport: aiTransport, permitsRequest: { configStore.revision() == revision }
+            )), config: config, onVerifiedFacts: onVerifiedFacts, onProgress: onProgress)
             : nil
         return EnrichmentCoordinator(
             metadataLookup: SequentialBookMetadataLookup.live(onProgress: onProgress),
@@ -53,6 +68,7 @@ struct EnrichmentCoordinator: BookEnriching, Sendable {
         var fieldSources: [EnrichmentField: String] = [:]
 
         if mode.usesTraditionalSources,
+           BookIdentityMatcher.isKnownAuthor(current.author),
            current.missingFields.contains(.authorDescription),
            let localAuthorDescription = await lookupLocalAuthorDescription(current.author)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !localAuthorDescription.isEmpty,
@@ -69,7 +85,7 @@ struct EnrichmentCoordinator: BookEnriching, Sendable {
         if mode.usesTraditionalSources {
             let metadata = await metadataLookup.lookup(
                 draft: current,
-                missingFields: current.missingFields.subtracting([.aiIntroduction])
+                missingFields: current.missingBibliographicFields
             )
             current = metadata.draft
             sourceReports = metadata.sourceReports
@@ -97,6 +113,10 @@ struct EnrichmentCoordinator: BookEnriching, Sendable {
         }
 
         if current != draft { await onVerifiedFacts?(current) }
+        guard (try? await EnrichmentRequestEligibility.check()) != nil else {
+            return EnrichmentOutcome(originalDraft: draft, draft: current, sourceReports: sourceReports,
+                                     fieldSources: fieldSources, aiStatus: .cancelled, termination: .cancelled)
+        }
         let ai = await aiEnricher.enrich(draft: current, targets: aiTargets)
         return EnrichmentOutcome(
             originalDraft: draft,

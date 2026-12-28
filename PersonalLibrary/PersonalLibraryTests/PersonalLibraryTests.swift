@@ -604,7 +604,7 @@ struct ExcelExportTests {
 
     @Test("划线列追加在旧版表头之后")
     func columnHeadersCount() {
-        #expect(ExcelImportExportService.columnHeaders.count == 33)
+        #expect(ExcelImportExportService.columnHeaders.count == 34)
         // 第 32 列（索引 31）= AF 列，与外部整理 AI简介 时用的列序一致
         #expect(ExcelImportExportService.columnHeaders[31] == "AI简介")
         #expect(ExcelImportExportService.columnHeaders[0] == "序号")
@@ -615,6 +615,8 @@ struct ExcelExportTests {
         #expect(ExcelImportExportService.columnHeaders[26] == "微信读书阅读时长")
         #expect(ExcelImportExportService.columnHeaders[27] == "开始阅读日期")
         #expect(ExcelImportExportService.columnHeaders[28] == "状态变更时间")
+        #expect(ExcelImportExportService.columnHeaders[32] == "微信读书划线")
+        #expect(ExcelImportExportService.columnHeaders[33] == "出版日期")
     }
 
     @Test("阅读状态往返保留")
@@ -2176,7 +2178,7 @@ struct SmartFillPlatformBookTests {
 
 // MARK: - External API Contract Tests (Integration)
 
-@Suite("External API Contract Tests")
+@Suite("External API Contract Tests", .enabled(if: ProcessInfo.processInfo.environment["PL_LIVE_CONTRACTS"] == "1"))
 struct ExternalAPIContractTests {
 
     /// 带重试的网络请求。失败（网络不可达 / 非 200 / TLS 错误）时重试，
@@ -2665,7 +2667,7 @@ struct BookNeedsEnrichmentExtendedTests {
 
     @Test("纸质书全部字段完整不需要补全")
     func paperBookFullDataNotNeedEnrichment() {
-        let book = Book(title: "书", author: "作者", publisher: "出版社",
+        let book = Book(title: "书", author: "作者", translator: "译者", publisher: "出版社",
                         totalPages: 200, price: "¥59", bookType: .paper,
                         bookDescription: "简介")
         book.authorDescription = "作者简介"
@@ -2769,7 +2771,7 @@ struct WeReadBatchEnrichmentTests {
 
     @Test("筛选缺失数据的书 — 有完整数据的不需要补全")
     func bookWithCompleteDataNotNeedEnrichment() {
-        let book = Book(title: "完整书", author: "作者", publisher: "出版社",
+        let book = Book(title: "完整书", author: "作者", translator: "译者", publisher: "出版社",
                         totalPages: 300, price: "¥59", bookType: .ebook,
                         bookDescription: "简介")
         book.authorDescription = "作者简介"
@@ -3187,7 +3189,7 @@ struct BackgroundContextPerformanceTests {
         #expect(book3.isArchived == true)
     }
 
-    @Test("后台线程批量重命名作者 — 模拟 applyRename 模式")
+    @Test("数据维护批量重命名单著和合著的作者")
     func backgroundRenameAuthor() async throws {
         let config = ModelConfiguration(isStoredInMemoryOnly: true)
         let container = try ModelContainer(for: Book.self, Tag.self, Bookshelf.self, ReadingRecord.self, configurations: config)
@@ -3202,29 +3204,10 @@ struct BackgroundContextPerformanceTests {
         mainContext.insert(book3)
         try mainContext.save()
 
-        let bookIDs = [book1, book2, book3].map(\.persistentModelID)
-        let oldName = "张立宪 主编"
-        let newName = "张立宪"
-
-        // 后台线程执行重命名
-        let count = await Task.detached(priority: .utility) {
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-            var updated = 0
-            for id in bookIDs {
-                guard let book = bgContext.model(for: id) as? Book else { continue }
-                if book.author == oldName {
-                    book.author = newName
-                    updated += 1
-                } else if book.author.contains(oldName) {
-                    let parts = book.author.components(separatedBy: ", ")
-                    let newParts = parts.map { $0 == oldName ? newName : $0 }
-                    book.author = newParts.joined(separator: ", ")
-                    updated += 1
-                }
-            }
-            if updated > 0 { try? bgContext.save() }
-            return updated
+        let count = try await Task.detached(priority: .utility) {
+            let context = ModelContext(container)
+            context.autosaveEnabled = false
+            return try BibliographicNameField.author.rename("张立宪 主编", to: "张立宪", in: context)
         }.value
 
         #expect(count == 2)
@@ -3240,7 +3223,7 @@ struct BackgroundContextPerformanceTests {
         #expect(b3?.author == "王五")
     }
 
-    @Test("后台线程删除书架 — 模拟 deleteShelf 模式")
+    @Test("删除书架后保留书籍并移除关系")
     func backgroundDeleteShelf() async throws {
         let config = ModelConfiguration(isStoredInMemoryOnly: true)
         let container = try ModelContainer(for: Book.self, Tag.self, Bookshelf.self, ReadingRecord.self, configurations: config)
@@ -3257,21 +3240,8 @@ struct BackgroundContextPerformanceTests {
         try mainContext.save()
 
         let shelfID = shelf.persistentModelID
-        let bookIDs = [book1, book2].map(\.persistentModelID)
-
-        // 后台删除书架但保留书
-        await Task.detached(priority: .utility) {
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-            for id in bookIDs {
-                if let book = bgContext.model(for: id) as? Book {
-                    book.bookshelf = nil
-                }
-            }
-            if let shelfObj = bgContext.model(for: shelfID) as? Bookshelf {
-                bgContext.delete(shelfObj)
-            }
-            try? bgContext.save()
+        try await Task.detached(priority: .utility) {
+            try Bookshelf.remove(shelfID, includingBooks: false, in: container)
         }.value
 
         // 验证：书架被删，书还在但 bookshelf 为 nil
@@ -3283,7 +3253,7 @@ struct BackgroundContextPerformanceTests {
         #expect(books.allSatisfy { $0.bookshelf == nil })
     }
 
-    @Test("后台线程批量打标签 — 模拟 applyTags 模式")
+    @Test("批量打标签复用相同标签并保存到每本书")
     func backgroundApplyTags() async throws {
         let config = ModelConfiguration(isStoredInMemoryOnly: true)
         let container = try ModelContainer(for: Book.self, Tag.self, Bookshelf.self, ReadingRecord.self, configurations: config)
@@ -3298,31 +3268,8 @@ struct BackgroundContextPerformanceTests {
         let bookIDs = [book1, book2].map(\.persistentModelID)
         let tagNames = ["科幻", "推荐"]
 
-        await Task.detached(priority: .utility) {
-            let bgContext = ModelContext(container)
-            bgContext.autosaveEnabled = false
-
-            var tagMap: [String: PersonalLibrary.Tag] = [:]
-            let allTags = (try? bgContext.fetch(FetchDescriptor<PersonalLibrary.Tag>())) ?? []
-            for tag in allTags { tagMap[tag.name] = tag }
-            for name in tagNames where tagMap[name] == nil {
-                let newTag = PersonalLibrary.Tag(name: name)
-                bgContext.insert(newTag)
-                tagMap[name] = newTag
-            }
-
-            for id in bookIDs {
-                guard let book = bgContext.model(for: id) as? Book else { continue }
-                var bookTags = book.tags ?? []
-                for name in tagNames {
-                    if !bookTags.contains(where: { $0.name == name }),
-                       let tag = tagMap[name] {
-                        bookTags.append(tag)
-                    }
-                }
-                book.tags = bookTags
-            }
-            try? bgContext.save()
+        try await Task.detached(priority: .utility) {
+            try TagMaintenance.apply(tagNames, to: bookIDs, in: container)
         }.value
 
         // 验证
@@ -4064,7 +4011,7 @@ struct CoverImageProcessorTests {
 
 @Suite("Book hasCoverData Threshold Tests")
 struct BookCoverThresholdTests {
-    @Test("nil 和无法解码的小数据视为无封面，大数据延后到展示时解码")
+    @Test("损坏的本地数据不会阻止重新获取封面，合法的小图可以显示")
     func threshold() {
         let book = Book(title: "T", author: "A")
         book.coverImageData = nil
@@ -4074,7 +4021,11 @@ struct BookCoverThresholdTests {
         book.coverImageData = Data(repeating: 1, count: 1023)
         #expect(book.hasCoverData == false)
         book.coverImageData = Data(repeating: 1, count: 2048)
-        #expect(book.hasCoverData == true)
+        #expect(!book.hasCoverData)
+        #expect(!BookCoverSnapshot(book).hasLocalCover)
+        book.coverImageData = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 10)).pngData { _ in }
+        #expect(book.hasCoverData)
+        #expect(BookCoverSnapshot(book).hasLocalCover)
     }
 }
 
@@ -4670,7 +4621,7 @@ struct CoverDomainPolicyTests {
     func allowsWhitelistAndSubdomains() {
         #expect(CoverImageDomainPolicy.isAllowed("https://img1.doubanio.com/view/a.jpg"))
         #expect(CoverImageDomainPolicy.isAllowed("https://covers.openlibrary.org/b/id/1.jpg"))
-        #expect(CoverImageDomainPolicy.isAllowed("https://books.google.com/c.jpg"))
+        #expect(CoverImageDomainPolicy.isAllowed("https://books.google.com/books/content?id=sample&img=1"))
     }
 
     @Test("后缀冒充域名被拒（doubanio.com 不放行 evildoubanio.com）")

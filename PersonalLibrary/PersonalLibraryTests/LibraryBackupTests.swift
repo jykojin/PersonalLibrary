@@ -6,6 +6,49 @@ import Testing
 @MainActor
 @Suite("单文件书库备份与恢复")
 struct LibraryBackupTests {
+    @Test("超过 8 GiB 的书库只要有足够的磁盘空间就能通过恢复预算校验")
+    func largeRestoreUsesActualAvailableSpace() throws {
+        let budget = BackupService.RestoreBudget()
+        let bytes: Int64 = 12 * 1024 * 1024 * 1024
+        let required = bytes + budget.reserveBytes
+        try budget.checkSpace(for: bytes, availableBytes: required)
+        #expect(throws: BackupError.self) { try budget.checkSpace(for: bytes, availableBytes: required - 1) }
+    }
+
+    @Test("超过恢复容量的备份不会出现在可分享列表", arguments: [true, false])
+    func backupIsRestorableBeforeSharing(limitEntries: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try Library(in: root, name: "source")
+        let store = try original.open()
+        store.mainContext.insert(Book(title: "可恢复性样本", author: "样本"))
+        try store.mainContext.save()
+        var budget = BackupService.RestoreBudget()
+        if limitEntries { budget.maximumEntries = 1 }
+        else { budget.maximumBytes = 512 }
+        let limited = BackupService(databaseURL: original.url, backupDirectory: root, restoreBudget: budget)
+        await #expect(throws: BackupError.self) { _ = try await limited.createBackup() }
+        #expect(limited.listLocalBackups().isEmpty)
+    }
+
+    @Test("恢复前核对归档项数和可用空间，拒绝后原书库仍可打开", arguments: [true, false])
+    func restoreStaysWithinDiskBudget(entryBudget: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try Library(in: root, name: "original")
+        let store = try original.open()
+        store.mainContext.insert(Book(title: "保留此书", author: "样本"))
+        try store.mainContext.save()
+        let archive = try await original.service.createBackup()
+        var budget = BackupService.RestoreBudget()
+        if entryBudget { budget.maximumEntries = 1 }
+        else { budget.reserveBytes = .max }
+        let limited = BackupService(databaseURL: original.url, backupDirectory: root, restoreBudget: budget)
+        await #expect(throws: BackupError.self) { try await limited.restoreBackup(from: archive.url) }
+        let reopened = try limited.openForLaunch(Library.openStore)
+        #expect(reopened.configurations.first?.url == original.url)
+        #expect(try reopened.mainContext.fetch(FetchDescriptor<Book>()).map(\.title) == ["保留此书"])
+    }
     private struct Library {
         let service: BackupService
         let url: URL

@@ -427,16 +427,7 @@ struct AddBookView: View {
     // MARK: - Local Author Description
 
     private func findLocalAuthorDescription(for authorName: String) -> String? {
-        guard !authorName.isEmpty else { return nil }
-        let name = authorName
-        var descriptor = FetchDescriptor<Book>(
-            predicate: #Predicate { $0.author == name && $0.authorDescription != nil }
-        )
-        guard let matches = try? modelContext.fetch(descriptor) else { return nil }
-        return matches
-            .compactMap { $0.authorDescription }
-            .filter { !$0.isEmpty }
-            .max(by: { $0.count < $1.count })
+        BookService.localAuthorDescription(for: authorName, in: modelContext)
     }
 
     // MARK: - Save
@@ -511,8 +502,7 @@ struct AddBookView: View {
                     coverImageURL: coverURLVal
                 )
                 book.coverImageData = rawCover.map { CoverImageProcessor.thumbnailData(from: $0) }  // 大图先压缩略图（后台线程）
-                book.status = statusVal
-                book.statusChangedDate = Date()
+                book.setManualStatus(statusVal, at: completedAt)
                 book.rating = ratingVal
                 book.bookIntroduction = bookIntroductionVal
                 book.addSource = source

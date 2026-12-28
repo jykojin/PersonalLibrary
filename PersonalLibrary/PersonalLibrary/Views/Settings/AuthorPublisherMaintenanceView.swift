@@ -66,7 +66,7 @@ struct DataMaintenanceView: View {
         .sheet(item: $editingItem) { item in
             editSheet(for: item)
         }
-        .alert("完成", isPresented: $showingResult) {
+        .alert("修改结果", isPresented: $showingResult) {
             Button("好的") {}
         } message: {
             Text(resultMessage)
@@ -276,7 +276,7 @@ struct DataMaintenanceView: View {
             var authorDict: [String: Int] = [:]
             var publisherDict: [String: Int] = [:]
             for book in books where !book.isArchived {
-                let authors = book.author.components(separatedBy: ", ")
+                let authors = Book.bibliographicNames(in: book.author)
                 for name in authors {
                     let trimmed = name.trimmingCharacters(in: .whitespaces)
                     if !trimmed.isEmpty && trimmed != "未知作者" {
@@ -284,7 +284,7 @@ struct DataMaintenanceView: View {
                     }
                 }
                 if let p = book.publisher, !p.isEmpty {
-                    let publishers = p.components(separatedBy: ", ")
+                    let publishers = Book.bibliographicNames(in: p)
                     for name in publishers {
                         let trimmed = name.trimmingCharacters(in: .whitespaces)
                         if !trimmed.isEmpty {
@@ -375,66 +375,23 @@ struct DataMaintenanceView: View {
 
         let tab = selectedTab
         let container = modelContext.container
-        let bookIDs = allBooks.map(\.persistentModelID)
-        let tagIDs = allTags.map(\.persistentModelID)
 
         editingItem = nil
 
         Task {
-            let updatedCount = await Task.detached(priority: .utility) {
-                let bgContext = ModelContext(container)
-                bgContext.autosaveEnabled = false
-                var count = 0
+            do {
+                let updatedCount = try await Task.detached(priority: .utility) {
+                    let bgContext = ModelContext(container)
+                    bgContext.autosaveEnabled = false
+                    if tab == 2 { return try TagMaintenance.rename(oldName, to: trimmedNew, in: bgContext) }
+                    let field: BibliographicNameField = tab == 0 ? .author : .publisher
+                    return try field.rename(oldName, to: trimmedNew, in: bgContext)
+                }.value
 
-                if tab == 0 {
-                    for id in bookIDs {
-                        guard let book = bgContext.model(for: id) as? Book else { continue }
-                        if book.author == oldName {
-                            book.author = trimmedNew
-                            count += 1
-                        } else if book.author.contains(oldName) {
-                            let parts = book.author.components(separatedBy: ", ")
-                            let newParts = parts.map { $0 == oldName ? trimmedNew : $0 }
-                            let joined = newParts.joined(separator: ", ")
-                            if joined != book.author {
-                                book.author = joined
-                                count += 1
-                            }
-                        }
-                    }
-                } else if tab == 1 {
-                    for id in bookIDs {
-                        guard let book = bgContext.model(for: id) as? Book else { continue }
-                        if book.publisher == oldName {
-                            book.publisher = trimmedNew
-                            count += 1
-                        } else if let p = book.publisher, p.contains(oldName) {
-                            let parts = p.components(separatedBy: ", ")
-                            let newParts = parts.map { $0 == oldName ? trimmedNew : $0 }
-                            let joined = newParts.joined(separator: ", ")
-                            if joined != p {
-                                book.publisher = joined
-                                count += 1
-                            }
-                        }
-                    }
-                } else {
-                    // 标签重命名
-                    for id in tagIDs {
-                        guard let tag = bgContext.model(for: id) as? Tag else { continue }
-                        if tag.name == oldName {
-                            tag.name = trimmedNew
-                            count = (tag.books ?? []).count
-                            break
-                        }
-                    }
-                }
-
-                if count > 0 { try? bgContext.save() }
-                return count
-            }.value
-
-            resultMessage = "已将「\(oldName)」改为「\(trimmedNew)」，更新了 \(updatedCount) 本书"
+                resultMessage = "已将「\(oldName)」改为「\(trimmedNew)」，更新了 \(updatedCount) 本书"
+            } catch {
+                resultMessage = "改名失败：\(error.localizedDescription)"
+            }
             showingResult = true
             rebuildCaches()
         }
@@ -567,7 +524,8 @@ struct DataMaintenanceView: View {
             for book in allBooks where !book.isArchived {
                 if let desc = book.authorDescription, !desc.isEmpty {
                     let trimmed = book.author.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty && cache[trimmed] == nil {
+                    if BookIdentityMatcher.isKnownAuthor(trimmed), !Book.descriptionNeedsRefresh(desc),
+                       desc.count > (cache[trimmed]?.count ?? 0) {
                         cache[trimmed] = desc
                     }
                 }
@@ -642,11 +600,13 @@ struct DataMaintenanceView: View {
                 }
 
                 let tFill0 = CFAbsoluteTimeGetCurrent()
-                let outcome = await coordinator.enrich(
-                    snapshot.draft,
-                    mode: mode,
-                    localAuthorDescription: localAuthorDescription
-                )
+                let outcome = await EnrichmentRequestEligibility.$current.withValue({
+                    guard let current = try? EnrichmentBookPersistence.eligibleBatchSnapshot(
+                        for: bookID, bookType: bookType, mode: mode, in: container) else { return false }
+                    return current.draft.hasSameBookIdentity(as: snapshot.draft)
+                }) {
+                    await coordinator.enrich(snapshot.draft, mode: mode, localAuthorDescription: localAuthorDescription)
+                }
                 let tFill1 = CFAbsoluteTimeGetCurrent()
                 AppLogger.perf("\(mode)[\(index+1)/\(totalCount)] \(title) | enrich:\(Int((tFill1-tFill0)*1000))ms fields:\(outcome.changedFields.count)", category: "BatchEnrich")
 
@@ -711,9 +671,9 @@ struct ItemBooksView: View {
     private var books: [Book] {
         switch fieldType {
         case 0:
-            return allBooks.filter { !$0.isArchived && $0.author.components(separatedBy: ", ").contains(itemName) }
+            return allBooks.filter { !$0.isArchived && Book.bibliographicNames(in: $0.author).contains(itemName) }
         case 1:
-            return allBooks.filter { !$0.isArchived && ($0.publisher?.components(separatedBy: ", ").contains(itemName) ?? false) }
+            return allBooks.filter { !$0.isArchived && Book.bibliographicNames(in: $0.publisher).contains(itemName) }
         default:
             return allBooks.filter { !$0.isArchived && ($0.tags ?? []).contains(where: { $0.name == itemName }) }
         }

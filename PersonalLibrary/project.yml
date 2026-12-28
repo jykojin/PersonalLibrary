@@ -5,6 +5,9 @@ options:
     iOS: "17.0"
   xcodeVersion: "26.5"
   developmentLanguage: zh-Hans
+  postGenCommand: |
+    resolved_dir=PersonalLibrary.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+    mkdir -p "$resolved_dir" && cp Package.resolved "$resolved_dir/Package.resolved"
 
 packages:
   ZIPFoundation:
@@ -73,13 +76,14 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleDisplayName: "私人图书馆"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
     settings:
       base:
         # PRODUCT_BUNDLE_IDENTIFIER 和 DEVELOPMENT_TEAM 由 Config.xcconfig 提供
         # （见 Config.xcconfig.example，复制后填入自己的值）
         CURRENT_PROJECT_VERSION: 1
-        MARKETING_VERSION: "0.721"
+        MARKETING_VERSION: "0.722"
         CODE_SIGN_STYLE: Automatic
         ENABLE_PREVIEWS: YES
         DEVELOPMENT_ASSET_PATHS: "\"PersonalLibrary/Preview Content\""

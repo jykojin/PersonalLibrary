@@ -5,7 +5,8 @@ import Charts
 struct StatisticsView: View {
     @Query(sort: \Book.addedDate, order: .reverse) private var books: [Book]
     @Query private var records: [ReadingRecord]
-    @Query(sort: \Bookshelf.name) private var bookshelves: [Bookshelf]
+    @Environment(\.modelContext) private var modelContext
+    @State private var saveRevision = 0
 
     @State private var cachedStats: CachedStatistics?
     @State private var selectedTab: StatsTab = .overview
@@ -141,8 +142,11 @@ struct StatisticsView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("阅读统计")
-            .task { await computeStatsAsync() }
-            .onChange(of: books.count) { _, _ in Task { await computeStatsAsync() } }
+            .task(id: saveRevision) { await computeStatsAsync() }
+            .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave).receive(on: RunLoop.main)) { change in
+                if let saved = change.object as? ModelContext, saved.container !== modelContext.container { return }
+                saveRevision += 1
+            }
         }
     }
 
@@ -505,6 +509,15 @@ struct StatisticsView: View {
 
     enum RankingFilterType {
         case author, publisher, tag
+
+        func contains(_ name: String, in book: Book) -> Bool {
+            guard !book.isArchived else { return false }
+            switch self {
+            case .author: return Book.bibliographicNames(in: book.author).contains(name)
+            case .publisher: return Book.bibliographicNames(in: book.publisher).contains(name)
+            case .tag: return book.tags?.contains { $0.name == name } == true
+            }
+        }
     }
 
     private func rankingBlock(title: String, icon: String, items: [(name: String, count: Int)], color: Color, filterType: RankingFilterType) -> some View {
@@ -555,17 +568,7 @@ struct StatisticsView: View {
     }
 
     private func filteredBooksView(for name: String, type: RankingFilterType) -> some View {
-        let activeBooks = books.filter { !$0.isArchived }
-        let filtered: [Book]
-        switch type {
-        case .author:
-            filtered = activeBooks.filter { $0.author == name }
-        case .publisher:
-            filtered = activeBooks.filter { $0.publisher == name }
-        case .tag:
-            filtered = activeBooks.filter { $0.tags?.contains(where: { $0.name == name }) == true }
-        }
-        return FilteredBooksView(title: name, books: filtered)
+        FilteredBooksView(title: name, books: books.filter { type.contains(name, in: $0) })
     }
 
     // MARK: - 阅读状态
@@ -958,29 +961,31 @@ struct StatisticsView: View {
         return "\(minutes) 分钟"
     }
 
-    /// 异步计算统计数据，不阻塞主线程
     @MainActor
-    /// 在主线程提取纯值快照，再送入后台纯计算
     private func computeStatsAsync() async {
-        let bookSnapshots: [BookSnapshot] = books.map { book in
-            BookSnapshot(
-                isArchived: book.isArchived,
-                status: book.status,
-                bookType: book.bookType,
-                addSource: book.addSource,
-                rating: book.rating,
-                addedDate: book.addedDate,
-                finishedDate: book.finishedDate,
-                author: book.author,
-                publisher: book.publisher,
-                shelfName: book.bookshelf?.name,
-                tagNames: book.tags?.map(\.name) ?? []
-            )
-        }
-        let result = await Task.detached(priority: .userInitiated) {
-            Self.computeStatsFromSnapshots(books: bookSnapshots)
+        let revision = saveRevision
+        let container = modelContext.container
+        let result = await Task.detached(priority: .userInitiated) { () -> CachedStatistics? in
+            let context = ModelContext(container)
+            guard let books = try? context.fetch(FetchDescriptor<Book>()) else { return nil }
+            let snapshots = books.map { book in
+                BookSnapshot(
+                    isArchived: book.isArchived,
+                    status: book.status,
+                    bookType: book.bookType,
+                    addSource: book.addSource,
+                    rating: book.rating,
+                    addedDate: book.addedDate,
+                    finishedDate: book.finishedDate,
+                    author: book.author,
+                    publisher: book.publisher,
+                    shelfName: book.bookshelf?.name,
+                    tagNames: book.tags?.map(\.name) ?? []
+                )
+            }
+            return Self.computeStatsFromSnapshots(books: snapshots)
         }.value
-        cachedStats = result
+        if !Task.isCancelled, saveRevision == revision, let result { cachedStats = result }
     }
 
     /// 纯值快照 — 不引用任何 @Model，线程安全
@@ -1105,13 +1110,12 @@ struct StatisticsView: View {
             }
 
             // 作者统计
-            let author = book.author.trimmingCharacters(in: .whitespaces)
-            if !author.isEmpty && author != "未知作者" {
+            for author in Book.bibliographicNames(in: book.author) where author != "未知作者" {
                 authorCounts[author, default: 0] += 1
             }
 
             // 出版社统计
-            if let publisher = book.publisher, !publisher.isEmpty {
+            for publisher in Book.bibliographicNames(in: book.publisher) {
                 publisherCounts[publisher, default: 0] += 1
             }
 
@@ -1390,16 +1394,7 @@ struct FullRankingView: View {
     }
 
     private func filteredView(for name: String) -> FilteredBooksView {
-        let filtered: [Book]
-        switch filterType {
-        case .author:
-            filtered = books.filter { $0.author == name }
-        case .publisher:
-            filtered = books.filter { $0.publisher == name }
-        case .tag:
-            filtered = books.filter { $0.tags?.contains(where: { $0.name == name }) == true }
-        }
-        return FilteredBooksView(title: name, books: filtered)
+        FilteredBooksView(title: name, books: books.filter { filterType.contains(name, in: $0) })
     }
 }
 

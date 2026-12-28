@@ -117,18 +117,18 @@ enum BookIdentityMatcher {
     }
 
     static func isbnMatches(_ requested: String?, _ candidate: String?) -> Bool {
-        guard let requestedISBN = normalizedISBN(requested),
-              let candidateISBN = normalizedISBN(candidate) else {
-            return false
+        guard let first = canonicalISBN(requested), let second = canonicalISBN(candidate) else { return false }
+        return first == second
+    }
+
+    /// Preserve exact comparisons for legacy ten-digit strings with an invalid check digit.
+    static func canonicalISBN(_ value: String?) -> String? {
+        guard let normalized = normalizedISBN(value) else { return nil }
+        guard normalized.count == 10 else { return normalized }
+        let check = normalized.enumerated().reduce(0) { sum, entry in
+            sum + (10 - entry.offset) * (entry.element.wholeNumberValue ?? 10)
         }
-        if requestedISBN == candidateISBN {
-            return true
-        }
-        guard let requestedEquivalent = isbn13Equivalent(requestedISBN),
-              let candidateEquivalent = isbn13Equivalent(candidateISBN) else {
-            return false
-        }
-        return requestedEquivalent == candidateEquivalent
+        return check.isMultiple(of: 11) ? isbn13Equivalent(normalized) : normalized
     }
 
     static func hasValidISBN(_ value: String?) -> Bool {

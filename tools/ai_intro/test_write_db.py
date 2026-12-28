@@ -95,8 +95,8 @@ def test_mixed_batch_output_is_excluded_before_write(tmp_path, monkeypatch, inco
         row["title"] = source["title"]
         del payload["batch_id"]
     pipeline.write_json(output, payload)
-    pipeline.cmd_merge(Namespace())
-    assert pipeline.json.loads((tmp_path / "merged.json").read_text()) == []
+    assert pipeline.cmd_merge(Namespace()) == 1
+    assert not (tmp_path / "merged.json").exists()
     row["title"] = source["title"]
     pipeline.write_json(output, {"batch_id": "001", "results": [row]})
     pipeline.cmd_merge(Namespace())
@@ -116,3 +116,37 @@ def test_store_identity_prevents_writing_another_copy_with_identical_books(work)
     pipeline.write_json(args.merged, rows)
     assert pipeline.cmd_write_db(args) == 1
     assert intros(args.db) == ["旧甲", "旧乙"]
+
+
+def test_missing_batch_cannot_publish_a_partial_or_previous_merge(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "WORKDIR", tmp_path)
+    pipeline.write_json(tmp_path / "manifest.json", [{"batch_id": "001", "count": 1}])
+    pipeline.write_json(tmp_path / "in/batch_001.json", {"batch_id": "001", "books": [{"pk": 1}]})
+    pipeline.write_json(tmp_path / "merged.json", [{"pk": 42}])
+    assert pipeline.cmd_merge(Namespace()) == 1
+    assert not (tmp_path / "merged.json").exists()
+    assert pipeline.json.loads((tmp_path / "merge_report.json").read_text())["missing_batches"] == ["001"]
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("UPDATE ZBOOK SET ZBOOKINTRODUCTION='新简介'", 0),
+    ("UPDATE ZBOOK SET ZPUBLISHDATE=2", 1),
+    ("UPDATE ZBOOK SET Z_PK=3 WHERE Z_PK=1", 1),
+    ("DELETE FROM ZREADINGRECORD", 1),
+    ("DELETE FROM bookTags WHERE rowid=1", 1),
+])
+def test_verify_compares_content_and_multiplicity_outside_introduction(work, tmp_path, change, expected):
+    import shutil
+
+    args, _ = work
+    with closing(sqlite3.connect(args.db)) as db, db:
+        db.execute("ALTER TABLE ZBOOK ADD COLUMN ZPUBLISHDATE INTEGER DEFAULT 1")
+        db.execute("CREATE TABLE ZREADINGRECORD(Z_PK INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO ZREADINGRECORD VALUES(8)")
+        db.execute("CREATE TABLE bookTags(book INTEGER, tag INTEGER)")
+        db.executemany("INSERT INTO bookTags VALUES(1,2)", [(), ()])
+    args.original = tmp_path / "原始 ?# 副本.sqlite"
+    shutil.copyfile(args.db, args.original)
+    with closing(sqlite3.connect(args.db)) as db, db:
+        db.execute(change)
+    assert pipeline.cmd_verify(args) == expected

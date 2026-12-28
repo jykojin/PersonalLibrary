@@ -63,6 +63,10 @@ enum MetadataEnrichmentAttemptPolicy {
         }
         guard !attemptedStatuses.isEmpty else { return false }
         if attemptedStatuses.contains(.found) { return true }
+        if outcome.draft.missingBibliographicFields == [.translator] {
+            // 原作可以没有译者。目录正常查完以后结束，临时失败仍可重试。
+            return attemptedStatuses.allSatisfy { $0 == .notFound || $0 == .noNewFields }
+        }
         return attemptedStatuses.allSatisfy { $0 == .notFound }
     }
 }

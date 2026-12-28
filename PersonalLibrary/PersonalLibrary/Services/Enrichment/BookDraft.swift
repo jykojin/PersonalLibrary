@@ -45,12 +45,14 @@ struct BookDraft: Equatable, Sendable {
         self.notes = notes
     }
 
+    var missingBibliographicFields: Set<EnrichmentField> {
+        missingFields.subtracting([.aiIntroduction])
+    }
+
     var missingFields: Set<EnrichmentField> {
         var fields = Set<EnrichmentField>()
         if Self.isBlank(title) { fields.insert(.title) }
-        if Self.isBlank(author) || author.trimmingCharacters(in: .whitespacesAndNewlines) == "未知作者" {
-            fields.insert(.author)
-        }
+        if !BookIdentityMatcher.isKnownAuthor(author) { fields.insert(.author) }
         if Self.isBlank(translator) { fields.insert(.translator) }
         if Self.isBlank(publisher) { fields.insert(.publisher) }
         if publishDate == nil { fields.insert(.publishDate) }

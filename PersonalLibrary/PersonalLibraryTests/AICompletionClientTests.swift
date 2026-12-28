@@ -985,6 +985,32 @@ struct AICompletionClientTests {
         #expect(!MetadataRedirectURLProtocol.didReachRedirectTarget)
     }
 
+    @Test("书目服务同站重定向前重新确认查询资格", arguments: [true, false])
+    func metadataRedirectRechecksEligibility(canContinue: Bool) async throws {
+        actor Gate {
+            var checks = 0
+            func allows(_ subsequent: Bool) -> Bool {
+                checks += 1
+                return checks == 1 || subsequent
+            }
+        }
+        let gate = Gate()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MetadataRedirectURLProtocol.self]
+        let client = URLSessionHTTPDataClient(configuration: configuration)
+        let request = URLRequest(url: URL(string: "https://catalog.example/same-origin")!, timeoutInterval: 3)
+        do {
+            let (_, response) = try await EnrichmentRequestEligibility.$current.withValue({
+                await gate.allows(canContinue)
+            }) { try await client.data(for: request) }
+            #expect(canContinue)
+            #expect(response.url?.path == "/catalog-result")
+        } catch is CancellationError {
+            #expect(!canContinue)
+        }
+        #expect(await gate.checks == 2)
+    }
+
     @Test("无 Content-Length 的响应按分块累计并在超限块到达时拒绝")
     func responseBufferRejectsOversizedChunkBeforeAppendingIt() throws {
         var buffer = BoundedHTTPResponseBuffer(maximumResponseBytes: 16)
@@ -1274,8 +1300,8 @@ private final class MetadataRedirectURLProtocol: URLProtocol, @unchecked Sendabl
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        if request.url?.host == "attacker.example" {
-            Self.lock.withLock { Self.reachedRedirectTarget = true }
+        if request.url?.host == "attacker.example" || request.url?.path == "/catalog-result" {
+            if request.url?.host == "attacker.example" { Self.lock.withLock { Self.reachedRedirectTarget = true } }
             let response = HTTPURLResponse(
                 url: request.url!,
                 statusCode: 200,
@@ -1288,9 +1314,12 @@ private final class MetadataRedirectURLProtocol: URLProtocol, @unchecked Sendabl
             return
         }
 
-        let redirectURL = request.url?.path == "/cross-host"
-            ? URL(string: "https://attacker.example/private")!
-            : URL(string: "http://book.douban.com/private")!
+        let redirectURL: URL
+        switch request.url?.path {
+        case "/same-origin": redirectURL = URL(string: "https://catalog.example/catalog-result")!
+        case "/cross-host": redirectURL = URL(string: "https://attacker.example/private")!
+        default: redirectURL = URL(string: "http://book.douban.com/private")!
+        }
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: 302,

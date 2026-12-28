@@ -12,6 +12,23 @@ actor WeReadSkillProvider: WeReadDataSource {
 
     private let session: WeReadCredentialSession
     nonisolated var authorizationGeneration: UUID? { session.generation }
+    nonisolated var libraryOwner: WeReadLibraryOwner { session.libraryOwner }
+
+    func resolveLibraryOwner() async throws -> WeReadLibraryOwner {
+        if session.hasVerifiedOwner { return session.libraryOwner }
+        let generation = session.generation
+        // /user 的 userVid 由网关按当前 Bearer 凭据提供，请求不接受调用方指定 VID。
+        let profile = try await callAPI(apiName: "/user", version: "1.0.7")
+        let raw: String?
+        if let number = profile["userVid"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            raw = number.stringValue
+        } else {
+            raw = profile["userVid"] as? String
+        }
+        guard let vid = WeReadLoginPolicy.validReaderID(raw) else { throw WeReadError.readerIdentityUnavailable }
+        try session.bindReader(vid, generation: generation)
+        return session.libraryOwner
+    }
     private let httpClient: any HTTPDataClient
 
     init(httpClient: any HTTPDataClient = WeReadCredentialSession.httpClient,
@@ -95,9 +112,9 @@ actor WeReadSkillProvider: WeReadDataSource {
                 ?? book["recordReadingTime"] as? Int ?? 0
             // ttsTime：听书/TTS时长（秒）
             let ttsTime = book["ttsTime"] as? Int ?? 0
-            let totalSeconds = readingTime + ttsTime
+            let totalSeconds = WeReadBookProgress.totalReadingSeconds(readingTime, ttsTime)
             if totalSeconds > 0 {
-                result.readingHours = Double(totalSeconds) / 3600.0
+                result.readingHours = totalSeconds / 3600
             }
             // progress: 阅读进度百分比
             if let prog = book["progress"] as? Int {
@@ -111,7 +128,7 @@ actor WeReadSkillProvider: WeReadDataSource {
             } else if totalSeconds > 0, let updateTime = book["updateTime"] as? Int, updateTime > 0 {
                 // 回退策略：API 未返回 startReadingTime 但有阅读记录时，
                 // 用 updateTime - totalSeconds 估算首次阅读时间
-                let estimatedStart = max(0, updateTime - totalSeconds)
+                let estimatedStart = max(0, TimeInterval(updateTime) - totalSeconds)
                 result.startedReadingTime = Date(timeIntervalSince1970: TimeInterval(estimatedStart))
                 result.addedTime = Date(timeIntervalSince1970: TimeInterval(estimatedStart))
                 result.isStartedReadingTimeEstimated = true
@@ -257,11 +274,11 @@ actor WeReadSkillProvider: WeReadDataSource {
 
     // MARK: - Network
 
-    private func callAPI(apiName: String, params: [String: Any] = [:],
+    private func callAPI(apiName: String, params: [String: Any] = [:], version: String? = nil,
                          validating candidate: WeReadCredentialSession.CandidateAPIKey? = nil) async throws -> [String: Any] {
         var body: [String: Any] = [
             "api_name": apiName,
-            "skill_version": skillVersion
+            "skill_version": version ?? skillVersion
         ]
         for (k, v) in params {
             body[k] = v

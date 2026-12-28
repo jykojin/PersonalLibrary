@@ -2,7 +2,8 @@ import SwiftUI
 import SwiftData
 
 struct AddReadingRecordView: View {
-    @Bindable var book: Book
+    let session: BookDetailSession
+    private var book: Book { session.book }
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
 
@@ -69,7 +70,7 @@ struct AddReadingRecordView: View {
     private func saveRecord() {
         guard !didSave, let entry else { return }
         do {
-            try entry.save(for: book, in: modelContext)
+            try session.save(record: entry, in: modelContext.container)
         } catch {
             saveError = error.localizedDescription
             return

@@ -19,6 +19,7 @@ struct WeReadSyncView: View {
     @State private var showingLogin = false
     @State private var showingLogoutAlert = false
     @State private var showingWeReadImport = false
+    @State private var ownershipReviewIDs: Set<String>?
     @State private var showingSkillSetup = false
     @State private var showingResetAlert = false
     @State private var resetResultMessage: String?
@@ -88,6 +89,7 @@ struct WeReadSyncView: View {
             if isConnected {
                 Section {
                     Button {
+                        ownershipReviewIDs = nil
                         showingWeReadImport = true
                     } label: {
                         Label("批量导入（首次使用）", systemImage: "square.and.arrow.down.on.square")
@@ -265,8 +267,7 @@ struct WeReadSyncView: View {
                 Task {
                     do {
                         try await webService.setCookies(cookies)
-                        isConnected = true
-                        await performSync()
+                        await checkConnection()
                     } catch {
                         loginError = error.localizedDescription
                     }
@@ -279,7 +280,7 @@ struct WeReadSyncView: View {
             }
         }
         .sheet(isPresented: $showingWeReadImport) {
-            WeReadImportView()
+            WeReadImportView(initialOwnershipReview: ownershipReviewIDs)
         }
         .onChange(of: showingWeReadImport) { _, isShowing in
             if !isShowing {
@@ -483,7 +484,16 @@ struct WeReadSyncView: View {
                     .font(.subheadline)
                 }
 
-                if !result.hasChanges {
+                if result.ownerConfirmationCount > 0 {
+                    Button("查看旧记录归属待确认的书（\(result.ownerConfirmationCount) 本）") {
+                        ownershipReviewIDs = result.ownerConfirmationIDs
+                        showingWeReadImport = true
+                    }
+                    Text("请在批量导入中核对这些书。原设备仍保留原登录时，可先在那里同步，再恢复书库。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !result.hasChanges && result.ownerConfirmationCount == 0 {
                     Label("已是最新，无需更新", systemImage: "checkmark.circle")
                         .foregroundStyle(.green)
                         .font(.subheadline)
@@ -502,7 +512,9 @@ struct WeReadSyncView: View {
     // MARK: - Actions
 
     private func checkConnection() async {
-        isConnected = await activeProvider.isConnected()
+        let mode = connectionMode
+        let connected = await activeProvider.isConnected()
+        if mode == connectionMode { isConnected = connected }
     }
 
     private func performSync() async {
@@ -514,17 +526,20 @@ struct WeReadSyncView: View {
         }
 
         AppLogger.warning("[SYNC-VIEW] 用户点击立即同步，调用 sync", category: "WeReadSync")
+        let mode = connectionMode
+        let generation = activeProvider.authorizationGeneration
         let result = await syncService.sync(modelContext: modelContext) { progress in
             Task { @MainActor in
                 syncProgress = progress
             }
         }
         AppLogger.warning("[SYNC-VIEW] sync 返回: error=\(result.error ?? "nil"), new=\(result.newBooksImported), progress=\(result.progressUpdated)", category: "WeReadSync")
-        syncResult = result
-
-        if result.error?.contains("过期") == true || result.error?.contains("登录") == true {
-            isConnected = false
+        guard connectionMode == mode, activeProvider.authorizationGeneration == generation else {
+            await checkConnection()
+            return
         }
+        syncResult = result
+        if result.requiresLogin { isConnected = false }
     }
 }
 

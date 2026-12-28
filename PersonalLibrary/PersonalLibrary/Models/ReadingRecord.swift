@@ -44,83 +44,87 @@ struct ReadingRecordEntry {
         startPage >= 0 && endPage > startPage && endPage <= totalPages && durationMinutes >= 0
     }
 
-    @MainActor
-    func save(for source: Book, in owner: ModelContext) throws {
-        let context = ModelContext(owner.container)
-        context.autosaveEnabled = false
-        let id = source.persistentModelID
-        var descriptor = FetchDescriptor<Book>(predicate: #Predicate { $0.persistentModelID == id })
-        descriptor.fetchLimit = 1
-        guard !source.isDeleted, let book = try context.fetch(descriptor).first else { throw SaveError.missingBook }
-        guard isValid(totalPages: book.totalPages) else { throw SaveError.invalidRange }
-
-        // Read the committed summary again. A newer edit on the displayed model takes precedence.
-        let before = ReadingSummary(source)
-        let stored = ReadingSummary(book)
-        let pendingManualChange = source.hasChanges && before != stored
-        var summary = pendingManualChange ? before : stored
+    fileprivate func insert(for book: Book, in context: ModelContext, keepManualProgress: Bool) throws {
+        guard isValid(totalPages: book.totalPages) else { throw BookDetailSaveError.invalidRange }
         let calendar = Calendar.current
         func laterDay(_ value: Date) -> Bool {
             calendar.compare(value, to: date, toGranularity: .day) == .orderedDescending
         }
         let newerRecord = (book.readingRecords ?? []).contains { laterDay($0.date) }
-        let newerStatus = summary.statusChangedDate.map(laterDay) ?? false
-        if !pendingManualChange && !newerRecord && !newerStatus && summary.status != .finished && summary.status != .dropped {
-            summary.page = max(summary.page, endPage)
+        let newerStatus = book.statusChangedDate.map(laterDay) ?? false
+        if !keepManualProgress && !newerRecord && !newerStatus && book.status != .finished && book.status != .dropped {
+            book.currentPage = max(book.currentPage, endPage)
             if endPage == book.totalPages {
-                summary.status = .finished
-                summary.finishedDate = summary.finishedDate ?? date
-                summary.statusChangedDate = date
-            } else if summary.status == .idle || summary.status == .wishlist {
-                summary.status = .reading
-                summary.statusChangedDate = date
+                book.setManualStatus(.finished, at: date)
+            } else if book.status == .idle || book.status == .wishlist {
+                book.setManualStatus(.reading, at: date)
             }
         }
+        context.insert(ReadingRecord(book: book, date: date, startPage: startPage, endPage: endPage,
+                                     durationMinutes: durationMinutes, note: note))
+    }
+}
 
-        // Commit the record and summary together on the context observed by the detail screen.
-        let record = ReadingRecord(book: source, date: date, startPage: startPage, endPage: endPage,
-                                   durationMinutes: durationMinutes, note: note)
-        owner.insert(record)
-        summary.apply(to: source)
-        do {
-            try owner.save()
-        } catch {
-            source.readingRecords?.removeAll { $0 === record }
-            owner.delete(record)
-            before.apply(to: source)
-            throw error
-        }
+/// Pending edits live outside SwiftData. Every save starts with the current stored book and
+/// returns that instance to the detail screen, including its newly inserted reading records.
+@MainActor @Observable
+final class BookDetailSession {
+    private(set) var book: Book
+    private(set) var context: ModelContext?
+    var notes: String?
+    var rating: RatingChange = .unchanged
+    var newStatus: (value: ReadingStatus, date: Date)?
+    var currentPage: Int?
+
+    enum RatingChange { case unchanged, set(Int?) }
+
+    init(book: Book) {
+        self.book = book
     }
 
-    private struct ReadingSummary: Equatable {
-        var page: Int
-        var status: ReadingStatus
-        var statusChangedDate: Date?
-        var finishedDate: Date?
-
-        init(_ book: Book) {
-            page = book.currentPage
-            status = book.status
-            statusChangedDate = book.statusChangedDate
-            finishedDate = book.finishedDate
-        }
-
-        func apply(to book: Book) {
-            if book.currentPage != page { book.currentPage = page }
-            if book.status != status { book.status = status }
-            if book.statusChangedDate != statusChangedDate { book.statusChangedDate = statusChangedDate }
-            if book.finishedDate != finishedDate { book.finishedDate = finishedDate }
-        }
+    private func load(in container: ModelContainer) throws -> (context: ModelContext, book: Book) {
+        let target = ModelContext(container)
+        target.autosaveEnabled = false
+        let id = book.persistentModelID
+        var request = FetchDescriptor<Book>(predicate: #Predicate { $0.persistentModelID == id })
+        request.fetchLimit = 1
+        guard !book.isDeleted, let stored = try target.fetch(request).first else { throw BookDetailSaveError.missingBook }
+        return (target, stored)
     }
 
-    private enum SaveError: LocalizedError {
-        case missingBook, invalidRange
+    func reload(in container: ModelContainer) throws {
+        let latest = try load(in: container)
+        context = latest.context
+        book = latest.book
+    }
 
-        var errorDescription: String? {
-            switch self {
-            case .missingBook: return "这本书已不存在，无法保存阅读记录。"
-            case .invalidRange: return "请检查起止页、总页数和阅读时长。"
-            }
+    func save(record: ReadingRecordEntry? = nil, archive: Bool = false, in container: ModelContainer) throws {
+        let latest = try load(in: container)
+        let stored = latest.book
+        if let notes { stored.notes = notes.isEmpty ? nil : notes }
+        if case .set(let stars) = rating { stored.rating = stars }
+        if let newStatus { stored.setManualStatus(newStatus.value, at: newStatus.date) }
+        if let currentPage { stored.currentPage = currentPage }
+        if archive { stored.isArchived = true }
+        try record?.insert(for: stored, in: latest.context, keepManualProgress: newStatus != nil || currentPage != nil)
+        try latest.context.save()
+
+        context = latest.context
+        book = stored
+        notes = nil
+        rating = .unchanged
+        newStatus = nil
+        currentPage = nil
+    }
+}
+
+private enum BookDetailSaveError: LocalizedError {
+    case missingBook, invalidRange
+
+    var errorDescription: String? {
+        switch self {
+        case .missingBook: "这本书已不存在，无法保存。"
+        case .invalidRange: "请检查起止页、总页数和阅读时长。"
         }
     }
 }

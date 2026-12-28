@@ -65,6 +65,12 @@ struct WeReadBookProgress: Codable {
     let updateTime: Int?  // Unix 时间戳（最后阅读时间）
     let ttsTime: Int?  // 有声书收听时间（秒）
     let finishedDate: Int?  // 读完时间（Unix 时间戳）
+
+    static func totalReadingSeconds(_ readingTime: Int?, _ ttsTime: Int?) -> TimeInterval {
+        TimeInterval(max(0, readingTime ?? 0)) + TimeInterval(max(0, ttsTime ?? 0))
+    }
+
+    var readingHours: Double { Self.totalReadingSeconds(readingTime, ttsTime) / 3600 }
 }
 
 /// 阅读详情（开始/完成时间）
@@ -87,8 +93,11 @@ struct WeReadImportItem: Identifiable {
     let progress: Int  // 0-100
     let readingTime: Int  // 秒
     let ttsTime: Int  // 有声书时长（秒）
+    var totalReadingSeconds: TimeInterval { WeReadBookProgress.totalReadingSeconds(readingTime, ttsTime) }
+    var readingHours: Double { totalReadingSeconds / 3600 }
     let isFinished: Bool
-    let bookType: BookType  // 电子书或有声书（微信读书不会有纸质书）
+    let declaredBookType: BookType?
+    var bookType: BookType { declaredBookType ?? .ebook } // 新条目的展示和入库默认值
     let isUserImported: Bool  // true = 用户导入(type==1), false = 平台书(type==0)
     let addedTime: Date?  // 加入书架时间
     let finishedTime: Date?  // 读完时间
@@ -100,7 +109,7 @@ struct WeReadImportItem: Identifiable {
          publisher: String? = nil, isbn: String? = nil, intro: String? = nil,
          translator: String? = nil, category: String? = nil,
          progress: Int = 0, readingTime: Int = 0, ttsTime: Int = 0,
-         isFinished: Bool = false, bookType: BookType = .ebook,
+         isFinished: Bool = false, bookType: BookType? = .ebook,
          isUserImported: Bool = false,
          addedTime: Date? = nil, finishedTime: Date? = nil,
          price: Double? = nil, publishTime: String? = nil,
@@ -118,7 +127,7 @@ struct WeReadImportItem: Identifiable {
         self.readingTime = readingTime
         self.ttsTime = ttsTime
         self.isFinished = isFinished
-        self.bookType = bookType
+        self.declaredBookType = bookType
         self.isUserImported = isUserImported
         self.addedTime = addedTime
         self.finishedTime = finishedTime
@@ -129,25 +138,48 @@ struct WeReadImportItem: Identifiable {
 }
 
 extension WeReadImportItem {
-    /// A fallback match must uniquely identify an active, unbound copy of this medium.
-    func unboundLocalMatch(in context: ModelContext) throws -> Book? {
-        func eligible(_ book: Book) -> Bool {
-            !book.isArchived && book.wereadBookId == nil && book.bookType == bookType
+    func matchesBoundMedium(_ book: Book) -> Bool {
+        guard let declaredBookType else { return book.bookType == .ebook || book.bookType == .audiobook }
+        return book.bookType == declaredBookType
+    }
+}
+
+/// Builds the local edition candidates once per import or sync. Keep checking each record's
+/// binding because another remote item in the same batch can already have claimed it.
+struct WeReadUnboundBookIndex {
+    private struct TitleAuthor: Hashable {
+        let title: String
+        let author: String
+    }
+    private var byISBN: [String: [Book]] = [:]
+    private var byTitleAuthor: [TitleAuthor: [Book]] = [:]
+
+    init(in context: ModelContext) throws {
+        let descriptor = FetchDescriptor<Book>(predicate: #Predicate { !$0.isArchived && $0.wereadBookId == nil })
+        for book in try context.fetch(descriptor) where book.bookType != .paper {
+            if let isbn = Self.isbnKey(book.isbn) { byISBN[isbn, default: []].append(book) }
+            byTitleAuthor[TitleAuthor(title: book.title, author: book.author), default: []].append(book)
         }
-        if let isbn, !isbn.isEmpty {
-            let matches = try context.fetch(FetchDescriptor<Book>(predicate: #Predicate { $0.isbn == isbn }))
-                .filter(eligible)
+    }
+
+    private static func isbnKey(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return BookIdentityMatcher.canonicalISBN(raw) ?? raw
+    }
+
+    func uniqueMatch(for item: WeReadImportItem) -> Book? {
+        guard let medium = item.declaredBookType else { return nil }
+        func eligible(_ book: Book) -> Bool {
+            !book.isArchived && book.wereadBookId == nil && book.bookType == medium
+        }
+        let isbn = Self.isbnKey(item.isbn)
+        if let isbn {
+            let matches = (byISBN[isbn] ?? []).filter(eligible)
             if !matches.isEmpty { return matches.count == 1 ? matches[0] : nil }
         }
-
-        let wantedTitle = title
-        let wantedAuthor = author
-        let candidates = try context.fetch(FetchDescriptor<Book>(
-            predicate: #Predicate { $0.title == wantedTitle && $0.author == wantedAuthor }
-        )).filter { book in
-            eligible(book) && (isbn?.isEmpty != false || book.isbn?.isEmpty != false || book.isbn == isbn)
-        }
-        return candidates.count == 1 ? candidates[0] : nil
+        let named = byTitleAuthor[TitleAuthor(title: item.title, author: item.author)] ?? []
+        let matches = named.filter { eligible($0) && (isbn == nil || $0.isbn?.isEmpty != false) }
+        return matches.count == 1 ? matches[0] : nil
     }
 }
 
@@ -175,10 +207,15 @@ struct WeReadCoverTarget: Sendable {
         return book
     }
 
-    func download(in container: ModelContainer, isCurrent: @Sendable () -> Bool,
+    func download(in container: ModelContainer, isCurrent: @escaping @Sendable () -> Bool,
                   using downloader: @Sendable (String) async -> Data?) async {
-        guard !Task.isCancelled, isCurrent(), eligibleBook(in: ModelContext(container)) != nil,
-              let data = await downloader(url), !Task.isCancelled, isCurrent() else { return }
+        guard !Task.isCancelled, isCurrent(), eligibleBook(in: ModelContext(container)) != nil else { return }
+        let downloaded = await EnrichmentRequestEligibility.$current.withValue({
+            isCurrent() && eligibleBook(in: ModelContext(container)) != nil
+        }) {
+            await downloader(url)
+        }
+        guard let data = downloaded, !Task.isCancelled, isCurrent() else { return }
         let context = ModelContext(container)
         context.autosaveEnabled = false
         guard let book = eligibleBook(in: context) else { return }
@@ -196,6 +233,11 @@ actor WeReadService: WeReadDataSource {
     private let baseURL = "https://weread.qq.com"
     private let session: WeReadCredentialSession
     nonisolated var authorizationGeneration: UUID? { session.generation }
+    nonisolated var libraryOwner: WeReadLibraryOwner { session.libraryOwner }
+    func resolveLibraryOwner() async throws -> WeReadLibraryOwner {
+        guard session.hasVerifiedOwner else { throw WeReadError.readerIdentityUnavailable }
+        return session.libraryOwner
+    }
     private let httpClient: any HTTPDataClient
 
     init(httpClient: any HTTPDataClient = WeReadCredentialSession.httpClient,
@@ -209,7 +251,9 @@ actor WeReadService: WeReadDataSource {
 
     /// 仅保存访问阅读接口所需的两个凭据。
     func setCookies(_ cookieString: String) throws {
-        try session.replace(with: WeReadLoginPolicy.normalize(cookieString))
+        let normalized = WeReadLoginPolicy.normalize(cookieString)
+        guard WeReadLoginPolicy.readerID(in: normalized) != nil else { throw WeReadError.authFailed }
+        try session.replace(with: normalized)
     }
 
     /// 获取当前 Cookie（优先内存，fallback Keychain）
@@ -369,8 +413,7 @@ actor WeReadService: WeReadDataSource {
         // 3. 获取阅读时长和进度（优先用缓存，否则拉书架）
         if let progressMap = cachedProgress {
             if let progress = progressMap[bookId] {
-                let totalSeconds = (progress.readingTime ?? 0) + (progress.ttsTime ?? 0)
-                result.readingHours = Double(totalSeconds) / 3600.0
+                result.readingHours = progress.readingHours
                 if let prog = progress.progress, prog > 0 {
                     result.progress = prog
                 }
@@ -380,8 +423,7 @@ actor WeReadService: WeReadDataSource {
                 let shelfData = try await fetchShelf()
                 if let progressList = shelfData.bookProgress,
                    let progress = progressList.first(where: { $0.bookId == bookId }) {
-                    let totalSeconds = (progress.readingTime ?? 0) + (progress.ttsTime ?? 0)
-                    result.readingHours = Double(totalSeconds) / 3600.0
+                    result.readingHours = progress.readingHours
                     if let prog = progress.progress, prog > 0 {
                         result.progress = prog
                     }
@@ -430,36 +472,51 @@ actor WeReadService: WeReadDataSource {
         _ items: [WeReadImportItem],
         modelContext callerContext: ModelContext,
         isCurrent suppliedCheck: (@Sendable () -> Bool)? = nil,
-        connectionID: UUID? = nil,
+        owner suppliedOwner: WeReadLibraryOwner? = nil,
+        separateCopyIDs: Set<String> = [],
         coverDownloader: @escaping @Sendable (String) async -> Data? = { await BookService.downloadImage(from: $0) }
     ) async throws -> ImportSummary {
         let generation = authorizationGeneration
-        let sourceID = suppliedCheck == nil ? generation : connectionID
+        let owner = suppliedOwner ?? libraryOwner
         let isCurrent: @Sendable () -> Bool = suppliedCheck ?? { self.authorizationGeneration == generation }
         guard isCurrent() else { throw WeReadError.authFailed }
         let modelContext = ModelContext(callerContext.container)
         modelContext.autosaveEnabled = false
         var addedBooks: [Book] = []
         var skipped = 0
+        var ownerConfirmationIDs = Set<String>()
 
         // 获取或创建"微信读书"标签和书架（MainActor 操作）
         let wereadTag = try findOrCreateTag(name: "微信读书", modelContext: modelContext)
         let wereadShelf = try findOrCreateBookshelf(name: "微信读书", icon: "iphone", modelContext: modelContext)
 
+        let bound = try modelContext.fetch(FetchDescriptor<Book>(predicate: #Predicate { $0.wereadBookId != nil }))
+        var boundByID = Dictionary(grouping: bound, by: \.wereadBookId)
+        var unboundIndex: WeReadUnboundBookIndex?
+
         // 先插入所有书籍（不下载封面），速度优先
         for item in items where item.isSelected {
-            let remoteID = item.id
-            let descriptor = FetchDescriptor<Book>(predicate: #Predicate { $0.wereadBookId == remoteID })
-            let matching = try modelContext.fetch(descriptor).filter {
-                $0.bookType == item.bookType && $0.wereadConnectionID == sourceID
+            let sameRemoteID = boundByID[item.id] ?? []
+            let matching = sameRemoteID.filter {
+                item.matchesBoundMedium($0) && owner.contains($0.wereadConnectionID)
             }
             if !matching.isEmpty {
+                for book in matching where book.wereadConnectionID != owner.id {
+                    book.wereadConnectionID = owner.id
+                }
                 skipped += 1
                 continue
             }
-            if try item.unboundLocalMatch(in: modelContext) != nil {
-                skipped += 1
-                continue
+            if !separateCopyIDs.contains(item.id) {
+                if sameRemoteID.contains(where: { owner.requiresConfirmation(for: $0.wereadConnectionID) }) {
+                    ownerConfirmationIDs.insert(item.id)
+                    continue
+                }
+                if unboundIndex == nil { unboundIndex = try WeReadUnboundBookIndex(in: modelContext) }
+                if unboundIndex?.uniqueMatch(for: item) != nil {
+                    skipped += 1
+                    continue
+                }
             }
 
             let book = Book(
@@ -473,7 +530,7 @@ actor WeReadService: WeReadDataSource {
                 coverImageURL: item.cover
             )
             book.wereadBookId = item.id
-            book.wereadConnectionID = sourceID
+            book.wereadConnectionID = owner.id
             book.addSource = .wereadImported
             book.isWereadUserImported = item.isUserImported
 
@@ -486,10 +543,7 @@ actor WeReadService: WeReadDataSource {
                 book.publishDate = WeReadSyncService.parsePublishDate(pt)
             }
             // 阅读时长
-            let totalSeconds = item.readingTime + item.ttsTime
-            if totalSeconds > 0 {
-                book.wereadReadingHours = Double(totalSeconds) / 3600.0
-            }
+            book.wereadReadingHours = item.readingHours
             // 阅读进度
             if item.progress > 0 {
                 book.wereadProgress = item.progress
@@ -523,13 +577,14 @@ actor WeReadService: WeReadDataSource {
             book.tags = bookTags
 
             modelContext.insert(book)
+            boundByID[item.id, default: []].append(book)
             addedBooks.append(book)
         }
 
         // 记录导入历史
         let totalSelected = items.filter { $0.isSelected }.count
         let record = ImportRecord(source: "微信读书导入", totalCount: totalSelected,
-                                  successCount: addedBooks.count, skippedCount: skipped)
+                                  successCount: addedBooks.count, skippedCount: skipped + ownerConfirmationIDs.count)
         modelContext.insert(record)
         guard isCurrent() else { throw WeReadError.authFailed }
         try modelContext.save()
@@ -543,7 +598,7 @@ actor WeReadService: WeReadDataSource {
             }
         }
 
-        return ImportSummary(imported: addedBooks.count, skipped: skipped, coverTask: coverTask)
+        return ImportSummary(imported: addedBooks.count, skipped: skipped, ownerConfirmationIDs: ownerConfirmationIDs, coverTask: coverTask)
     }
 
     /// 查找或创建书架（委托给 BookService）
@@ -554,6 +609,7 @@ actor WeReadService: WeReadDataSource {
     struct ImportSummary {
         let imported: Int
         let skipped: Int
+        let ownerConfirmationIDs: Set<String>
         var coverTask: Task<Void, Never>?
     }
 
@@ -716,6 +772,14 @@ enum WeReadError: Error, LocalizedError {
     case httpError(statusCode: Int)
     case apiError(code: Int, message: String)
     case noData
+    case readerIdentityUnavailable
+
+    var requiresLogin: Bool {
+        switch self {
+        case .authFailed, .cookieExpired, .httpError(401), .httpError(403): return true
+        default: return false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -726,6 +790,7 @@ enum WeReadError: Error, LocalizedError {
         case .httpError(let code): return "HTTP 错误 (\(code))"
         case .apiError(_, let message): return "API 错误: \(message)"
         case .noData: return "没有获取到数据"
+        case .readerIdentityUnavailable: return "暂时无法核实微信读书账号，请重试。"
         }
     }
 }

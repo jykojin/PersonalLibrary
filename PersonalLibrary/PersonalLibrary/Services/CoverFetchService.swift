@@ -101,23 +101,42 @@ final class CoverImageCache: @unchecked Sendable {
 
 // MARK: - 封面域名白名单策略（独立出来便于单测）
 
-/// 校验封面图片 URL 是否在白名单域名内（仅 https）。
-/// 用精确的"等于或 .子域"匹配，避免 hasSuffix 被 evildoubanio.com 之类后缀冒充绕过（SSRF）。
+/// 自动查询仅访问各书目服务用于图片、详情或搜索的 HTTPS 路由。
 enum CoverImageDomainPolicy {
-    static let allowedDomains = [
-        "doubanio.com",
-        "ddimg.cn",
-        "douban.com",
-        "openlibrary.org",
-        "googleapis.com",
-        "books.google.com",
-        "covers.openlibrary.org"
-    ]
-
     static func isAllowed(_ urlStr: String) -> Bool {
-        guard let url = URL(string: urlStr), url.scheme == "https",
-              let host = url.host?.lowercased(), !host.isEmpty else { return false }
-        return allowedDomains.contains { host == $0 || host.hasSuffix("." + $0) }
+        guard let url = URL(string: urlStr) else { return false }
+        return allows(url, resource: .image)
+    }
+
+    static func isCatalogHost(_ host: String) -> Bool {
+        ["book.douban.com", "covers.openlibrary.org", "books.google.com", "books.googleapis.com"].contains(host)
+            || isImageCDN(host)
+    }
+
+    private static func isImageCDN(_ host: String) -> Bool {
+        host.wholeMatch(of: /^img[0-9]{1,2}\.doubanio\.com$/) != nil
+            || host.wholeMatch(of: /^img[0-9]{1,2}m[0-9]{1,2}\.ddimg\.cn$/) != nil
+    }
+
+    static func allows(_ url: URL, resource: CatalogCoverResource) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.fragment == nil, url.port == nil || url.port == 443 else { return false }
+        switch resource {
+        case .page:
+            return host == "book.douban.com" && url.query == nil &&
+                url.path.wholeMatch(of: /^\/(?:subject\/[0-9]+|isbn\/[0-9Xx]{10,13})\/?$/) != nil
+        case .search:
+            return host == "book.douban.com" && url.path == "/j/subject_suggest"
+        case .directImage, .image:
+            if isImageCDN(host) {
+                return ["jpg", "jpeg", "png", "webp", "gif", "avif"].contains(url.pathExtension.lowercased())
+            }
+            if host == "covers.openlibrary.org" {
+                return url.path.wholeMatch(of: /^\/b\/(?:id|isbn|olid|oclc|lccn)\/[A-Za-z0-9-]+\.(?:jpg|jpeg|png)$/) != nil
+            }
+            return (host == "books.google.com" || host == "books.googleapis.com")
+                && ["/books/content", "/books/publisher/content"].contains(url.path)
+        }
     }
 }
 

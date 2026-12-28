@@ -29,12 +29,18 @@ struct BackupInfo: Identifiable {
 /// 备份错误
 enum BackupError: LocalizedError {
     case databaseNotFound
+    case backupTooLarge
+    case tooManyArchiveEntries
     case restoreFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .databaseNotFound:
             return "找不到数据库文件"
+        case .backupTooLarge:
+            return "备份文件超过可恢复的大小上限"
+        case .tooManyArchiveEntries:
+            return "备份中的文件和目录超过可恢复的数量上限"
         case .restoreFailed(let reason):
             return "恢复失败：\(reason)"
         }
@@ -51,13 +57,29 @@ final class BackupService {
 
     private let databaseURL: URL
     private let backupDirectory: URL
+    private let restoreBudget: RestoreBudget
+
+    struct RestoreBudget {
+        var maximumBytes: Int64 = .max
+        var maximumEntries = 100_000
+        var reserveBytes: Int64 = 64 * 1024 * 1024
+
+        func checkSpace(for bytes: Int64, availableBytes: Int64) throws {
+            guard bytes <= maximumBytes else { throw BackupError.backupTooLarge }
+            guard availableBytes >= bytes, availableBytes - bytes >= reserveBytes else {
+                throw BackupError.restoreFailed("可用空间不足，无法恢复备份")
+            }
+        }
+    }
 
     init(
         databaseURL: URL = ModelConfiguration("PersonalLibrary").url,
-        backupDirectory: URL = URL.documentsDirectory.appendingPathComponent("Backups")
+        backupDirectory: URL = URL.documentsDirectory.appendingPathComponent("Backups"),
+        restoreBudget: RestoreBudget = .init()
     ) {
         self.databaseURL = databaseURL
         self.backupDirectory = backupDirectory
+        self.restoreBudget = restoreBudget
     }
 
     private struct Selection: Codable {
@@ -207,6 +229,8 @@ final class BackupService {
         )
         let draft = staging.appendingPathComponent("backup.plbackup")
         try fm.zipItem(at: snapshot, to: draft)
+        let size = try Self.regularFileSize(at: draft)
+        try validateArchive(Archive(url: draft, accessMode: .read, pathEncoding: nil), size: size)
         let now = Date()
         let directory = backupDirectory
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -214,9 +238,8 @@ final class BackupService {
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         let name = "PersonalLibrary_\(formatter.string(from: now))_\(UUID().uuidString.prefix(8)).plbackup"
         let destination = directory.appendingPathComponent(name)
-        let size = try draft.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         try fm.moveItem(at: draft, to: destination)
-        return BackupInfo(url: destination, date: now, fileSize: Int64(size))
+        return BackupInfo(url: destination, date: now, fileSize: size)
     }
 
     private static let archiveRoot = "Library-v1"
@@ -243,13 +266,23 @@ final class BackupService {
         var read: Result<Void, Error>?
         NSFileCoordinator().coordinate(readingItemAt: sourceURL, options: [], error: &error) { url in
             read = Result {
+                let size = try Self.regularFileSize(at: url)
+                try checkSpace(for: size, in: directory)
                 if let archive = try? Archive(url: url, accessMode: .read, pathEncoding: nil) {
-                    try Self.extract(archive, from: url, into: directory)
+                    try extract(archive, size: size, into: directory)
                 } else {
-                    try fm.copyItem(at: url, to: store)
+                    try Self.validateSQLiteHeader(at: url)
                     let wal = Self.walSidecarURL(for: url)
+                    var walSize: Int64?
                     if fm.fileExists(atPath: wal.path) {
-                        try fm.copyItem(at: wal, to: Self.walSidecarURL(for: store))
+                        let bytes = try Self.regularFileSize(at: wal)
+                        guard bytes <= restoreBudget.maximumBytes - size else { throw BackupError.backupTooLarge }
+                        try checkSpace(for: size + bytes, in: directory)
+                        walSize = bytes
+                    }
+                    try Self.copyRegularFile(at: url, to: store, bytes: size)
+                    if let walSize {
+                        try Self.copyRegularFile(at: wal, to: Self.walSidecarURL(for: store), bytes: walSize)
                     }
                 }
             }
@@ -269,13 +302,49 @@ final class BackupService {
         for task in running { task.cancel() }
     }
 
-    private static func extract(_ archive: Archive, from source: URL, into directory: URL) throws {
+    private static func regularFileSize(at url: URL) throws -> Int64 {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, size >= 0 else { throw BackupError.restoreFailed("无法读取备份文件大小") }
+        return Int64(size)
+    }
+
+    private func checkSpace(for bytes: Int64, in directory: URL) throws {
+        let fileSystem = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        guard let free = (fileSystem[.systemFreeSize] as? NSNumber)?.int64Value else {
+            throw BackupError.restoreFailed("可用空间不足，无法恢复备份")
+        }
+        try restoreBudget.checkSpace(for: bytes, availableBytes: free)
+    }
+
+    private static func copyRegularFile(at source: URL, to destination: URL, bytes: Int64) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw BackupError.restoreFailed("无法创建恢复文件")
+        }
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+        var remaining = bytes
+        while let block = try input.read(upToCount: 256 * 1024), !block.isEmpty {
+            try Task.checkCancellation()
+            guard Int64(block.count) <= remaining else { throw BackupError.restoreFailed("备份文件大小发生变化") }
+            try output.write(contentsOf: block)
+            remaining -= Int64(block.count)
+        }
+        guard remaining == 0 else { throw BackupError.restoreFailed("备份文件读取不完整") }
+    }
+
+    private func validateArchive(_ archive: Archive, size: Int64) throws {
         // v1 使用无压缩归档，提取的总字节数不能超过文件本身。
-        let bytes = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        var remaining = UInt64(bytes)
+        guard size <= restoreBudget.maximumBytes else { throw BackupError.backupTooLarge }
+        var remaining = UInt64(size)
+        var entries = Set<String>()
         for entry in archive {
+            try Task.checkCancellation()
+            guard entries.count < restoreBudget.maximumEntries else { throw BackupError.tooManyArchiveEntries }
             let names = entry.path.split(separator: "/", omittingEmptySubsequences: false)
-            guard names.first == Substring(archiveRoot),
+            guard names.first == Substring(Self.archiveRoot), entries.insert(entry.path).inserted,
                   names.dropLast().allSatisfy({ !$0.isEmpty }),
                   names.allSatisfy({ $0 != "." && $0 != ".." }),
                   !entry.path.contains("\0"), entry.type != .symlink, !entry.isCompressed,
@@ -283,6 +352,13 @@ final class BackupService {
                 throw BackupError.restoreFailed("无效的书库归档")
             }
             remaining -= entry.uncompressedSize
+        }
+    }
+
+    private func extract(_ archive: Archive, size: Int64, into directory: URL) throws {
+        try validateArchive(archive, size: size)
+        for entry in archive {
+            try Task.checkCancellation()
             let output = directory.appendingPathComponent(entry.path)
             guard try archive.extract(entry, to: output) == entry.checksum else {
                 throw BackupError.restoreFailed("备份文件校验失败")
@@ -290,13 +366,17 @@ final class BackupService {
         }
     }
 
-    private static func validate(store: URL) throws {
+    private static func validateSQLiteHeader(at store: URL) throws {
         // 空文件会被 Core Data 初始化为新库，须先验证文件头。
         let handle = try FileHandle(forReadingFrom: store)
         defer { try? handle.close() }
         guard try handle.read(upToCount: 16) == Data("SQLite format 3\0".utf8) else {
             throw BackupError.restoreFailed("文件不完整，或不是书库备份")
         }
+    }
+
+    private static func validate(store: URL) throws {
+        try validateSQLiteHeader(at: store)
         var database: OpaquePointer?
         defer { sqlite3_close(database) }
         guard sqlite3_open_v2(store.path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {

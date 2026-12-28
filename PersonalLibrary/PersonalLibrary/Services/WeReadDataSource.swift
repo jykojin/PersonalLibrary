@@ -119,8 +119,13 @@ struct WeReadShelfSnapshot {
                 finishedTime = nil
             }
 
-            let typeInt = bookDict["type"] as? Int ?? 0
-            let bookType: BookType = (typeInt == 2 || typeInt == 3) ? .audiobook : .ebook
+            let typeInt = bookDict["type"] as? Int
+            let bookType: BookType?
+            switch typeInt {
+            case 0, 1: bookType = .ebook
+            case 2, 3: bookType = .audiobook
+            default: bookType = nil
+            }
             let isUserImported = typeInt == 1 || bookId.hasPrefix("CB_")
 
             let item = WeReadImportItem(
@@ -202,10 +207,28 @@ struct WeReadShelfSnapshot {
 
 // MARK: - 数据源协议
 
+/// 书库归属与单次登录的取消令牌分开。旧标识只来自本机曾持有的同一凭据。
+struct WeReadLibraryOwner: Sendable {
+    let id: UUID?
+    var legacyIDs: Set<UUID> = []
+
+    func requiresConfirmation(for candidate: UUID?) -> Bool {
+        guard let id, id.uuid.6 >> 4 == 8, !contains(candidate) else { return false }
+        // A different verified UUIDv8 is a separate reader. A legacy UUIDv4 or missing owner is ambiguous.
+        return candidate.map { $0.uuid.6 >> 4 != 8 } ?? true
+    }
+
+    func contains(_ candidate: UUID?) -> Bool {
+        candidate == id || candidate.map(legacyIDs.contains) == true
+    }
+}
+
 /// 微信读书数据源统一协议
 /// Web 模式和 Skill 模式各实现一个 Provider
 protocol WeReadDataSource: Sendable {
     var authorizationGeneration: UUID? { get }
+    var libraryOwner: WeReadLibraryOwner { get }
+    func resolveLibraryOwner() async throws -> WeReadLibraryOwner
     var usesBookmarkPolling: Bool { get }
 
     /// 是否已连接（Web: 有有效 Cookie; Skill: 有 API Key）
@@ -239,10 +262,12 @@ extension WeReadDataSource {
     /// 编辑页单本读取时核对当前记录和发起请求时的连接。
     func permitsReadingData(for book: Book, remoteID: String, connection: UUID?) -> Bool {
         guard let connection, authorizationGeneration == connection else { return false }
-        return !book.isArchived && book.wereadBookId == remoteID && book.wereadConnectionID == connection
+        return !book.isArchived && book.wereadBookId == remoteID && libraryOwner.contains(book.wereadConnectionID)
     }
 
     var authorizationGeneration: UUID? { nil }
+    var libraryOwner: WeReadLibraryOwner { WeReadLibraryOwner(id: authorizationGeneration) }
+    func resolveLibraryOwner() async throws -> WeReadLibraryOwner { libraryOwner }
     var usesBookmarkPolling: Bool { false }
     func fetchShelfSnapshot() async throws -> WeReadShelfSnapshot {
         WeReadShelfSnapshot(items: try await fetchAllBooks())
